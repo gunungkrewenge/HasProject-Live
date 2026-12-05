@@ -1,0 +1,59 @@
+name: HasStudio Server Link Probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      gist_id:
+        description: 'Encrypted Probe Gist ID'
+        required: true
+        type: string
+      probe_id:
+        description: 'Unique Probe Request ID'
+        required: true
+        type: string
+
+concurrency:
+  group: hasstudio-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Probe Tools (FFmpeg, Streamlink & yt-dlp)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xz-utils curl ca-certificates
+          python3 -m pip install --break-system-packages -q --upgrade cryptography requests streamlink "yt-dlp[default,curl-cffi]" ||             python3 -m pip install --break-system-packages -q --upgrade cryptography requests streamlink "yt-dlp[default]" ||             python3 -m pip install -q --upgrade cryptography requests streamlink yt-dlp
+
+          url=$(python3 -c 'import urllib.request, json; r=json.loads(urllib.request.urlopen("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest", timeout=20).read()); cands=[a["browser_download_url"] for a in r.get("assets",[]) if "linux64-gpl" in a["name"] and "shared" not in a["name"] and a["name"].endswith(".tar.xz")]; print(next((c for p in ["n9.1","n9.","n8.","master-latest"] for c in cands if p in c), ""))')
+          if [ -n "$url" ]; then
+            curl -fsSL "$url" -o /tmp/ffmpeg.tar.xz
+            mkdir -p /tmp/ff_ext
+            tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ff_ext --strip-components=1
+            sudo mv /tmp/ff_ext/bin/ffmpeg /usr/local/bin/ffmpeg
+            sudo mv /tmp/ff_ext/bin/ffprobe /usr/local/bin/ffprobe
+            sudo chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
+            rm -rf /tmp/ffmpeg.tar.xz /tmp/ff_ext
+          else
+            sudo apt-get install -y -qq ffmpeg
+          fi
+
+      - name: Run HasStudio Server Probe
+        env:
+          GIST_ID: ${{ github.event.inputs.gist_id }}
+          PROBE_ID: ${{ github.event.inputs.probe_id }}
+          APP_SECRET: ${{ secrets.APP_SECRET }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          COOKIE_TIKTOK: ${{ secrets.COOKIE_TIKTOK }}
+          COOKIE_X: ${{ secrets.COOKIE_X }}
+          COOKIE_KICK: ${{ secrets.COOKIE_KICK }}
+          COOKIE_IG: ${{ secrets.COOKIE_IG }}
+          COOKIE_OTHER: ${{ secrets.COOKIE_OTHER }}
+        run: python3 -u scripts/probe_link.py
