@@ -29,13 +29,17 @@ jobs:
           set -e
           sudo apt-get update -qq
           sudo apt-get install -y -qq xz-utils curl ca-certificates
-          python3 -m pip install --break-system-packages -q --upgrade cryptography requests streamlink "yt-dlp[default,curl-cffi]" ||             python3 -m pip install --break-system-packages -q --upgrade cryptography requests streamlink "yt-dlp[default]" ||             python3 -m pip install -q --upgrade cryptography requests streamlink yt-dlp
+          python3 -m pip install --break-system-packages -q --upgrade cryptography requests streamlink "yt-dlp[default,curl-cffi]" || python3 -m pip install --break-system-packages -q --upgrade cryptography requests streamlink "yt-dlp[default]" || python3 -m pip install -q --upgrade cryptography requests streamlink yt-dlp || true
+          if ! command -v yt-dlp >/dev/null 2>&1; then
+            sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+            sudo chmod +x /usr/local/bin/yt-dlp
+          fi
 
-          url=$(python3 -c 'import urllib.request, json; r=json.loads(urllib.request.urlopen("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest", timeout=20).read()); cands=[a["browser_download_url"] for a in r.get("assets",[]) if "linux64-gpl" in a["name"] and "shared" not in a["name"] and a["name"].endswith(".tar.xz")]; print(next((c for p in ["n9.1","n9.","n8.","master-latest"] for c in cands if p in c), ""))')
-          if [ -n "$url" ]; then
-            curl -fsSL "$url" -o /tmp/ffmpeg.tar.xz
-            mkdir -p /tmp/ff_ext
-            tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ff_ext --strip-components=1
+          url=$(curl -fsSL --max-time 20 "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" 2>/dev/null | python3 -c 'import sys, json; data=json.load(sys.stdin); cands=[a["browser_download_url"] for a in data.get("assets", []) if "linux64-gpl" in a["name"] and "shared" not in a["name"] and a["name"].endswith(".tar.xz")]; print(next((c for p in ["n9.1","n9.","n8.","master-latest"] for c in cands if p in c), ""))' 2>/dev/null || true)
+          if [ -z "$url" ]; then
+            url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+          fi
+          if curl -fsSL "$url" -o /tmp/ffmpeg.tar.xz && mkdir -p /tmp/ff_ext && tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ff_ext --strip-components=1; then
             sudo mv /tmp/ff_ext/bin/ffmpeg /usr/local/bin/ffmpeg
             sudo mv /tmp/ff_ext/bin/ffprobe /usr/local/bin/ffprobe
             sudo chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
