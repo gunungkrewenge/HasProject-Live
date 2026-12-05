@@ -135,13 +135,15 @@ class GistClient:
         self.secret = secret
         self.etag = None
         self.last_payload_raw = None
+        self.last_live_texts_raw = None
+        self.live_texts = {}
         if self.token:
             register_secret(self.token)
 
     def _headers(self, use_etag=False):
         h = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": "HasProject-Watchdog/1.0",
+            "User-Agent": "HasStudio-Watchdog/5.0",
         }
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
@@ -149,17 +151,36 @@ class GistClient:
             h["If-None-Match"] = self.etag
         return h
 
-    def fetch_config(self, use_etag=False):
-        """Returns (changed: bool, config_dict or None)"""
+    def poll_all(self, use_etag=False):
+        """Reads payload.enc AND live_texts.json in ONE ETag-cached GitHub Gist request.
+        Returns (cfg_changed, cfg_or_None, texts_changed, live_texts_dict)"""
         url = f"https://api.github.com/gists/{self.gist_id}"
         r = requests.get(url, headers=self._headers(use_etag=use_etag), timeout=20)
         if r.status_code == 304:
-            return False, None
+            return False, None, False, self.live_texts
         if r.status_code != 200:
             raise RuntimeError(f"Gagal membaca Gist (HTTP {r.status_code})")
         if "ETag" in r.headers:
             self.etag = r.headers["ETag"]
         files = r.json().get("files", {})
+
+        # Check live_texts.json (in-app instant live text updates without FFmpeg restart)
+        texts_changed = False
+        ltf = files.get("live_texts.json")
+        if ltf:
+            lt_raw = ltf.get("content", "")
+            if ltf.get("truncated") and ltf.get("raw_url"):
+                lt_raw = requests.get(ltf["raw_url"], timeout=15).text
+            if lt_raw != self.last_live_texts_raw:
+                try:
+                    parsed_lt = json.loads(lt_raw) if lt_raw.strip() else {}
+                    if isinstance(parsed_lt, dict):
+                        self.live_texts = parsed_lt
+                        self.last_live_texts_raw = lt_raw
+                        texts_changed = True
+                except Exception:
+                    pass
+
         pf = files.get("payload.enc")
         if not pf:
             raise RuntimeError("File payload.enc tidak ditemukan di Gist")
@@ -168,7 +189,7 @@ class GistClient:
             rr = requests.get(pf["raw_url"], timeout=20)
             enc_content = rr.text
         if use_etag and enc_content == self.last_payload_raw:
-            return False, None
+            return False, None, texts_changed, self.live_texts
         cfg = decrypt_aes_gcm(enc_content, self.secret)
         self.last_payload_raw = enc_content
         # Register sensitive fields immediately
@@ -178,7 +199,11 @@ class GistClient:
         for v in cfg.get("videos", []):
             hdr = v.get("headers") or {}
             register_secret(hdr.get("cookie", ""))
-        return True, cfg
+        return True, cfg, texts_changed, self.live_texts
+
+    def fetch_config(self, use_etag=False):
+        changed, cfg, _, _ = self.poll_all(use_etag=use_etag)
+        return changed, cfg
 
     def push_status(self, status_obj):
         """Overwrites compact <2KB status.json on Gist (skipped gracefully if no GIST_TOKEN)"""
@@ -212,10 +237,19 @@ def normalize_cloud_url(url):
     m = re.match(r"^https?://github\.com/([^/]+)/([^/]+)/blob/(.+)$", url)
     if m:
         return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{m.group(3)}"
+    # Google Docs -> export txt
+    m = re.search(r"docs\.google\.com/document/d/([a-zA-Z0-9_-]+)", url)
+    if m:
+        return f"https://docs.google.com/document/d/{m.group(1)}/export?format=txt"
     # Google Drive file/d/ID
     m = re.search(r"drive\.google\.com/file/d/([a-zA-Z0-9_-]+)", url)
     if m:
         return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+    # Dontpad -> .txt endpoint
+    m = re.match(r"^(https?://(?:www\.)?dontpad\.com/.+?)/?$", url, re.IGNORECASE)
+    if m:
+        base = m.group(1)
+        return base if base.lower().endswith(".txt") else base + ".txt"
     # Dropbox dl=0 -> dl=1
     if "dropbox.com" in url and "dl=0" in url:
         return url.replace("dl=0", "dl=1")
@@ -230,7 +264,7 @@ def probe_ffmpeg_caps():
     global _FFMPEG_CAPS_CACHE
     if _FFMPEG_CAPS_CACHE is not None:
         return _FFMPEG_CAPS_CACHE
-    caps = {"hls_persistent": False, "hls_multiple": False, "hls_live_start": False, "hls_max_reload": False, "fifo_muxer": False}
+    caps = {"hls_persistent": False, "hls_multiple": False, "hls_live_start": False, "hls_max_reload": False, "fifo_muxer": False, "drawtext_text_align": False}
     try:
         r = subprocess.run(["ffmpeg", "-hide_banner", "-h", "demuxer=hls"], capture_output=True, text=True, timeout=10)
         out = (r.stdout or "") + (r.stderr or "")
@@ -244,6 +278,12 @@ def probe_ffmpeg_caps():
         r2 = subprocess.run(["ffmpeg", "-hide_banner", "-h", "muxer=fifo"], capture_output=True, text=True, timeout=10)
         out2 = (r2.stdout or "") + (r2.stderr or "")
         caps["fifo_muxer"] = "fifo_format" in out2 and "drop_pkts_on_overflow" in out2
+    except Exception:
+        pass
+    try:
+        r3 = subprocess.run(["ffmpeg", "-hide_banner", "-h", "filter=drawtext"], capture_output=True, text=True, timeout=10)
+        out3 = (r3.stdout or "") + (r3.stderr or "")
+        caps["drawtext_text_align"] = "text_align" in out3
     except Exception:
         pass
     _FFMPEG_CAPS_CACHE = caps
@@ -485,7 +525,7 @@ def build_ytdlp_format_selector(ph, pfps, is_audio_only=False, hls_only=False):
             return f"b[height<={ph}][fps<=?35][protocol*=m3u8]/b[height<={ph}][protocol*=m3u8]/b[protocol*=m3u8]"
         if ph > 0:
             return f"b[height<={ph}][protocol*=m3u8]/b[protocol*=m3u8]"
-        return "b[protocol*=m3u8]"
+        return "b[height<=1080][protocol*=m3u8]/b[protocol*=m3u8]"
     if ph > 0 and pfps > 0 and pfps <= 35:
         return (
             f"b[height<={ph}][fps<=?35][protocol*=m3u8]/"
@@ -502,19 +542,60 @@ def build_ytdlp_format_selector(ph, pfps, is_audio_only=False, hls_only=False):
             f"best[height<={ph}]/b"
         )
     return (
+        "b[height<=1080][protocol*=m3u8]/"
         "b[protocol*=m3u8]/"
-        "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
-        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
-        "best[ext=mp4]/b"
+        "bestvideo[height<=1080][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+        "best[height<=1080][ext=mp4]/best[ext=mp4]/b"
     )
 
 
-def run_ytdlp_resolve(page_url, fmt_str, hmode, hdr, raw_headers_dict=None, extra_args=None):
-    cmd = ["yt-dlp", "--no-playlist", "--no-warnings", "--print", "is_live", "-g"]
-    if COOKIES_PATH.exists() and COOKIES_PATH.stat().st_size > 20:
+def _parse_yt_meta_line(line):
+    """Parse yt-dlp --print line: is_live|width|height|fps|vcodec|acodec"""
+    parts = [p.strip() for p in (line or "").split("|")]
+    if len(parts) < 6:
+        return None, None
+    first = parts[0].lower()
+    if first not in ("true", "false", "none", "na"):
+        return None, None
+    det_live = (first == "true")
+    def _to_int(s, d):
+        try:
+            v = int(float(s))
+            return v if v > 0 else d
+        except Exception:
+            return d
+    def _to_fps(s):
+        try:
+            v = float(s)
+            return round(v, 2) if 5.0 <= v <= 120.0 else 30.0
+        except Exception:
+            return 30.0
+    vc_raw = parts[4].lower()
+    ac_raw = parts[5].lower()
+    vcodec = "h264" if ("avc" in vc_raw or "h264" in vc_raw) else ("" if vc_raw in ("none", "na", "") else vc_raw.split(".")[0])
+    acodec = "aac" if ("mp4a" in ac_raw or "aac" in ac_raw) else ("" if ac_raw in ("none", "na", "") else ac_raw.split(".")[0])
+    meta = {
+        "has_video": True,
+        "has_audio": True,
+        "vcodec": vcodec or "h264",
+        "acodec": acodec or "aac",
+        "width": _to_int(parts[1], 1280),
+        "height": _to_int(parts[2], 720),
+        "fps": _to_fps(parts[3]),
+        "bitrate": 0,
+    }
+    return det_live, meta
+
+
+def run_ytdlp_resolve(page_url, fmt_str, hmode, hdr, raw_headers_dict=None, extra_args=None, use_cookies=True, use_impersonate=False):
+    cmd = ["yt-dlp", "--no-playlist", "--no-warnings", "--print", "%(is_live)s|%(width)s|%(height)s|%(fps)s|%(vcodec)s|%(acodec)s", "-g"]
+    if use_cookies and COOKIES_PATH.exists() and COOKIES_PATH.stat().st_size > 20:
         cmd += ["--cookies", str(COOKIES_PATH)]
     if shutil.which("node"):
         cmd += ["--js-runtimes", "node"]
+    if use_impersonate:
+        cmd += ["--impersonate", "chrome"]
     if extra_args:
         cmd += list(extra_args)
     cmd += ["-f", fmt_str]
@@ -529,21 +610,25 @@ def run_ytdlp_resolve(page_url, fmt_str, hmode, hdr, raw_headers_dict=None, extr
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
     if proc.returncode != 0:
         err_line = next((ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()), "")
-        return False, False, [], err_line
+        return False, False, [], err_line, None
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
     det_live = False
+    yt_meta = None
     urls = []
-    if lines:
-        first = lines[0].lower()
-        if first in ("true", "false", "none", "na"):
-            det_live = (first == "true")
-            urls = [u for u in lines[1:] if u.startswith("http")]
-        else:
-            urls = [u for u in lines if u.startswith("http")]
-    return bool(urls), det_live, urls, ""
+    for ln in lines:
+        if ln.startswith("http"):
+            urls.append(ln)
+        elif yt_meta is None and "|" in ln:
+            dl, ym = _parse_yt_meta_line(ln)
+            if ym is not None:
+                det_live = dl
+                yt_meta = ym
+        elif yt_meta is None and ln.lower() in ("true", "false", "none", "na"):
+            det_live = (ln.lower() == "true")
+    return bool(urls), det_live, urls, "", yt_meta
 
 
-def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, preferred_height=0, preferred_fps=0, source_url="", header_mode="auto"):
+def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, preferred_height=0, preferred_fps=0, source_url="", header_mode="auto", probe_recipe=None):
     """
     Returns dict: {url, auto_audio_url, is_live, headers, ytdlp_pipe_cmd, source_page_url}
     Fixes YouTube Live DASH 2.8s EOF by prioritizing HLS (.m3u8) via web_safari/tv clients
@@ -559,6 +644,11 @@ def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, 
     auto_audio = ""
     detected_live = False
     ytdlp_pipe_cmd = None
+    yt_meta = None
+    rec = probe_recipe if isinstance(probe_recipe, dict) else {}
+    rec_use_ck = rec.get("useCookies", True) if rec else True
+    rec_use_imp = bool(rec.get("useImpersonate", False))
+    rec_yt_cli = (rec.get("ytClient") or "").strip()
 
     # Twitch live video is handled natively by streamlink (faster & more reliable than yt-dlp);
     # for audio-only BG music, let yt-dlp resolve the direct HLS/audio_only URL so FFmpeg can mix it!
@@ -583,25 +673,47 @@ def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, 
         resolved_urls = []
         last_err = ""
         try:
+            # 0. If user applied a verified Server Probe recipe with specific ytClient or impersonate, try it first!
+            if rec and (rec_yt_cli or rec_use_imp):
+                ex = ["--extractor-args", f"youtube:player_client={rec_yt_cli}"] if rec_yt_cli else None
+                ok_p, dl_p, u_p, err_p, ym_p = run_ytdlp_resolve(
+                    url, fmt_hls if (is_yt and (mode == "live" or "/live/" in url.lower())) else fmt_main,
+                    hmode, hdr, headers_dict, extra_args=ex,
+                    use_cookies=bool(rec_use_ck), use_impersonate=rec_use_imp
+                )
+                if ok_p and u_p:
+                    detected_live = dl_p
+                    resolved_urls = u_p
+                    yt_meta = ym_p
+                    log(f"[Resolver] Memakai resep Tes Server (imp={rec_use_imp}, client={rec_yt_cli or 'default'}).")
+                elif err_p:
+                    last_err = err_p
+
             # For YouTube live links (both Video & BG Audio), try HLS-friendly clients first so yt-dlp returns .m3u8
-            if is_yt and (mode == "live" or "/live/" in url.lower()):
-                ok_h, dl_h, u_h, err_h = run_ytdlp_resolve(
+            if not resolved_urls and is_yt and (mode == "live" or "/live/" in url.lower()):
+                ok_h, dl_h, u_h, err_h, ym_h = run_ytdlp_resolve(
                     url, fmt_hls, hmode, hdr, headers_dict,
-                    extra_args=["--extractor-args", "youtube:player_client=web_safari,tv,web"]
+                    extra_args=["--extractor-args", "youtube:player_client=web_safari,tv,web"],
+                    use_cookies=bool(rec_use_ck), use_impersonate=rec_use_imp
                 )
                 if ok_h and u_h and is_hls_url(u_h[0]):
                     detected_live = dl_h or True
                     resolved_urls = u_h
+                    yt_meta = ym_h
                     log(f"[Resolver] YouTube Live {'Audio ' if is_audio_only else ''}HLS (.m3u8) berhasil diambil via web_safari/tv.")
                 elif err_h:
                     last_err = err_h
 
             # Standard yt-dlp resolve
             if not resolved_urls:
-                ok_s, dl_s, u_s, err_s = run_ytdlp_resolve(url, fmt_main, hmode, hdr, headers_dict)
+                ok_s, dl_s, u_s, err_s, ym_s = run_ytdlp_resolve(
+                    url, fmt_main, hmode, hdr, headers_dict,
+                    use_cookies=bool(rec_use_ck), use_impersonate=rec_use_imp
+                )
                 if ok_s and u_s:
                     detected_live = dl_s
                     resolved_urls = u_s
+                    yt_meta = ym_s
                 elif err_s:
                     last_err = err_s
 
@@ -609,13 +721,15 @@ def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, 
             if is_yt and resolved_urls and (detected_live or mode == "live") and not is_hls_url(resolved_urls[0]):
                 log("[Resolver] YouTube Live mengembalikan DASH (rawan EOF 3 detik) — mencoba ulang paksa HLS (.m3u8)...")
                 for client_arg in ("youtube:player_client=web_safari,tv", "youtube:player_client=ios,mweb", "youtube:player_client=tv,web"):
-                    ok_r, dl_r, u_r, _ = run_ytdlp_resolve(
+                    ok_r, dl_r, u_r, _, ym_r = run_ytdlp_resolve(
                         url, fmt_hls, hmode, hdr, headers_dict,
-                        extra_args=["--extractor-args", client_arg]
+                        extra_args=["--extractor-args", client_arg],
+                        use_cookies=bool(rec_use_ck), use_impersonate=rec_use_imp
                     )
                     if ok_r and u_r and is_hls_url(u_r[0]):
                         detected_live = dl_r or True
                         resolved_urls = u_r
+                        yt_meta = ym_r or yt_meta
                         log(f"[Resolver] Sukses dapat HLS (.m3u8) via {client_arg}!")
                         break
 
@@ -665,20 +779,24 @@ def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, 
         "headers": hdr,
         "ytdlp_pipe_cmd": ytdlp_pipe_cmd,
         "source_page_url": orig_page_url,
+        "yt_meta": yt_meta,
     }
 
 
-def ffprobe_media(url, headers_dict=None, timeout=20):
-    cmd = ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format"]
+def ffprobe_media(url, headers_dict=None, timeout=18):
+    cmd = ["ffprobe", "-v", "error", "-analyzeduration", "3000000", "-probesize", "3000000", "-print_format", "json", "-show_streams", "-show_format"]
     if is_http_url(url):
         hstr = build_header_string(headers_dict)
         if hstr:
             cmd += ["-headers", hstr]
-        cmd += ["-rw_timeout", "12000000"]
+        cmd += ["-rw_timeout", "10000000"]
     cmd.append(url)
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if p.returncode != 0:
+            err_msg = (p.stderr or "").strip().splitlines()
+            if err_msg:
+                log(f"[ffprobe] Gagal ({p.returncode}): {err_msg[0][:140]}")
             return None
         data = json.loads(p.stdout)
         v_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
@@ -704,7 +822,11 @@ def ffprobe_media(url, headers_dict=None, timeout=20):
             "fps": fps,
             "bitrate": int((data.get("format") or {}).get("bit_rate") or 0),
         }
-    except Exception:
+    except subprocess.TimeoutExpired:
+        log(f"[ffprobe] Timeout ({timeout}s) membaca metadata stream.")
+        return None
+    except Exception as e:
+        log(f"[ffprobe] Exception: {str(e)[:120]}")
         return None
 
 
@@ -746,37 +868,115 @@ def atomic_write_text(dest_path, content):
 # CLOUD TEXT SYNC THREAD (Atomic write every 10s)
 # ==============================================================================
 class CloudTextSyncer:
-    def __init__(self):
-        self.items = []  # list of (url, path)
+    """Fast cache-free cloud text syncer:
+    - GitHub Repo & Gist -> GitHub API + ETag (zero 5-min Fastly CDN cache!)
+    - Google Docs -> /export?format=txt + BOM strip
+    - Dontpad & others -> cache-buster query param + no-cache headers
+    - Per-item interval (1..120s), writes exact 0-byte file when empty for 100% transparency.
+    """
+    def __init__(self, github_token=""):
+        self.github_token = (github_token or "").strip()
+        self.items = []  # list of dicts
         self.stop_event = threading.Event()
         self.thread = None
 
-    def register(self, url, path):
-        self.items.append((normalize_cloud_url(url), path))
+    def register(self, raw_url, path, interval=5):
+        iv = max(1, min(120, int(interval or 5)))
+        self.items.append({
+            "raw_url": (raw_url or "").strip(),
+            "norm_url": normalize_cloud_url(raw_url),
+            "path": path,
+            "interval": iv,
+            "next_run": 0.0,
+            "etag": None,
+            "last_text": None,
+        })
 
-    def sync_once(self):
-        for url, path in self.items:
+    def _fetch_text_for_item(self, it):
+        raw = it["raw_url"]
+        norm = it["norm_url"]
+        gh_hdr = {"User-Agent": "HasStudio-Watchdog/5.0"}
+        if self.github_token:
+            gh_hdr["Authorization"] = f"Bearer {self.github_token}"
+        if it["etag"]:
+            gh_hdr["If-None-Match"] = it["etag"]
+
+        # 1. GitHub Repo (github.com/owner/repo/blob/branch/path or raw.githubusercontent.com/owner/repo/branch/path)
+        m_gh = re.match(r"^https?://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$", raw) or                re.match(r"^https?://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$", norm)
+        if m_gh:
+            owner, repo, branch, fpath = m_gh.group(1), m_gh.group(2), m_gh.group(3), m_gh.group(4).split("?")[0]
+            api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{fpath}?ref={branch}"
+            h = dict(gh_hdr)
+            h["Accept"] = "application/vnd.github.raw+json"
+            r = requests.get(api_url, headers=h, timeout=10)
+            if r.status_code == 304:
+                return None  # unchanged
+            if r.status_code == 200:
+                if "ETag" in r.headers:
+                    it["etag"] = r.headers["ETag"]
+                return r.text
+
+        # 2. GitHub Gist raw or page URL
+        m_gist = re.search(r"gist\.githubusercontent\.com/[^/]+/([a-f0-9]+)/(?:raw(?:/[^/]+)?/)?([^?]+)?", raw, re.I) or                  re.search(r"gist\.github\.com/[^/]+/([a-f0-9]+)", raw, re.I)
+        if m_gist:
+            gid = m_gist.group(1)
+            fname = (m_gist.group(2) if m_gist.lastindex and m_gist.lastindex >= 2 else "") or ""
+            h = dict(gh_hdr)
+            h["Accept"] = "application/vnd.github+json"
+            r = requests.get(f"https://api.github.com/gists/{gid}", headers=h, timeout=10)
+            if r.status_code == 304:
+                return None
+            if r.status_code == 200:
+                if "ETag" in r.headers:
+                    it["etag"] = r.headers["ETag"]
+                gfiles = r.json().get("files") or {}
+                if fname and fname in gfiles:
+                    return gfiles[fname].get("content", "")
+                for _, fobj in gfiles.items():
+                    return fobj.get("content", "")
+
+        # 3. Google Docs, Dontpad, Dropbox, Custom HTTP (with cache-buster)
+        sep = "&" if "?" in norm else "?"
+        bust_url = f"{norm}{sep}_cb={int(time.time() * 1000)}"
+        r = requests.get(bust_url, timeout=10, headers={
+            "Cache-Control": "no-cache, no-store, max-age=0",
+            "Pragma": "no-cache",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        })
+        if r.status_code == 200:
+            return r.text
+        return None
+
+    def sync_once(self, force=False):
+        now = time.time()
+        for it in self.items:
+            if not force and now < it["next_run"]:
+                continue
+            it["next_run"] = now + it["interval"]
             try:
-                r = requests.get(url, timeout=10, headers={"Cache-Control": "no-cache"})
-                if r.status_code == 200:
-                    atomic_write_text(path, r.text.strip())
-                elif not os.path.exists(path):
-                    atomic_write_text(path, "")
+                txt = self._fetch_text_for_item(it)
+                if txt is not None:
+                    clean = txt.lstrip("\ufeff").strip()
+                    if clean != it["last_text"] or not os.path.exists(it["path"]):
+                        atomic_write_text(it["path"], clean)
+                        it["last_text"] = clean
+                elif not os.path.exists(it["path"]):
+                    atomic_write_text(it["path"], "")
             except Exception:
-                if not os.path.exists(path):
-                    atomic_write_text(path, "")
+                if not os.path.exists(it["path"]):
+                    atomic_write_text(it["path"], "")
 
     def start(self):
         if not self.items:
             return
-        self.sync_once()
+        self.sync_once(force=True)
         self.stop_event.clear()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def _loop(self):
-        while not self.stop_event.wait(10):
-            self.sync_once()
+        while not self.stop_event.wait(1):
+            self.sync_once(force=False)
 
     def stop(self):
         self.stop_event.set()
@@ -938,7 +1138,7 @@ def build_color_filters(vis):
     return flts
 
 
-def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, disable_streamlink=False):
+def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, disable_streamlink=False, live_texts=None):
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     videos_cfg = [v for v in (cfg.get("videos") or []) if (v.get("url") or "").strip()]
     if not videos_cfg:
@@ -955,11 +1155,11 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, dis
     canvas = cfg.get("canvas") or {}
     bg_mode = canvas.get("bgMode", "direct")
 
-    # 1. Resolve & probe primary video (v4.9: opt-in probeApplied recipe support, 100% v4.8 default if unused)
-    v0 = videos_cfg[0]
-    if v0.get("probeApplied") and isinstance(v0.get("probeRecipe"), dict):
-        rec0 = v0["probeRecipe"]
-        log(f"[ProbeRecipe] Memakai resep teruji untuk Video Utama: engine={rec0.get('engine')} hdr={rec0.get('headerMode')}")
+    # 1. Resolve & probe primary video (v5.0: full probeRecipe + safe yt_meta fallback anti-timeout)
+    v0 = dict(videos_cfg[0])
+    rec0 = v0.get("probeRecipe") if (v0.get("probeApplied") and isinstance(v0.get("probeRecipe"), dict)) else None
+    if rec0:
+        log(f"[ProbeRecipe] Memakai resep teruji untuk Video Utama: engine={rec0.get('engine')} hdr={rec0.get('headerMode')} imp={rec0.get('useImpersonate', False)}")
         if rec0.get("headerMode"):
             v0["headerMode"] = rec0["headerMode"]
         if isinstance(rec0.get("headers"), dict) and rec0["headers"]:
@@ -967,7 +1167,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, dis
         if rec0.get("engine") == "ffmpeg":
             disable_streamlink = True
     hmode0 = v0.get("headerMode", "auto")
-    res0 = {"url": v0["url"], "auto_audio_url": "", "is_live": v0.get("mode") == "live", "headers": auto_fill_headers(v0["url"], v0.get("headers"), hmode0), "ytdlp_pipe_cmd": None, "source_page_url": v0["url"]} if dry_run else resolve_media_url(v0["url"], v0.get("mode", "auto"), v0.get("headers"), preferred_height=v0.get("preferredHeight", 0), preferred_fps=v0.get("preferredFps", 0), source_url=v0.get("sourceUrl", ""), header_mode=hmode0)
+    res0 = {"url": v0["url"], "auto_audio_url": "", "is_live": v0.get("mode") == "live", "headers": auto_fill_headers(v0["url"], v0.get("headers"), hmode0), "ytdlp_pipe_cmd": None, "source_page_url": v0["url"], "yt_meta": None} if dry_run else resolve_media_url(v0["url"], v0.get("mode", "auto"), v0.get("headers"), preferred_height=v0.get("preferredHeight", 0), preferred_fps=v0.get("preferredFps", 0), source_url=v0.get("sourceUrl", ""), header_mode=hmode0, probe_recipe=rec0)
     is_twitch0 = "twitch.tv/" in res0["url"].lower() and "/videos/" not in res0["url"].lower()
     if dry_run or is_twitch0:
         probe0 = {"has_video": True, "has_audio": True, "vcodec": "h264", "acodec": "aac", "width": 1920, "height": 1080, "fps": 60.0, "bitrate": 6000000}
@@ -981,6 +1181,9 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, dis
                 if probe_fb and probe_fb["has_video"]:
                     res0["headers"] = fb_hdr
                     probe0 = probe_fb
+        if (not probe0 or not probe0["has_video"]) and (res0.get("yt_meta") or res0.get("ytdlp_pipe_cmd")):
+            probe0 = res0.get("yt_meta") or {"has_video": True, "has_audio": True, "vcodec": "h264", "acodec": "aac", "width": 1280, "height": 720, "fps": 30.0, "bitrate": 0}
+            log(f"[Fallback] ffprobe timeout/gagal pada URL yt-dlp — lanjut memakai metadata yt-dlp ({probe0['width']}x{probe0['height']}@{probe0['fps']}fps).")
     if not probe0 or not probe0["has_video"]:
         raise RuntimeError("Video Utama gagal dibaca / tidak memiliki aliran video valid.")
 
@@ -990,10 +1193,19 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, dis
 
     # 2. Validate secondary videos
     resolved_videos = [(v0, res0, probe0)]
-    for idx, v in enumerate(videos_cfg[1:], start=1):
+    for idx, v_raw in enumerate(videos_cfg[1:], start=1):
+        v = dict(v_raw)
+        recv = v.get("probeRecipe") if (v.get("probeApplied") and isinstance(v.get("probeRecipe"), dict)) else None
+        if recv:
+            if recv.get("headerMode"):
+                v["headerMode"] = recv["headerMode"]
+            if isinstance(recv.get("headers"), dict) and recv["headers"]:
+                v["headers"] = recv["headers"]
         hm = v.get("headerMode", "auto")
-        rv = {"url": v["url"], "auto_audio_url": "", "is_live": v.get("mode") == "live", "headers": auto_fill_headers(v["url"], v.get("headers"), hm)} if dry_run else resolve_media_url(v["url"], v.get("mode", "auto"), v.get("headers"), preferred_height=v.get("preferredHeight", 0), preferred_fps=v.get("preferredFps", 0), source_url=v.get("sourceUrl", ""), header_mode=hm)
+        rv = {"url": v["url"], "auto_audio_url": "", "is_live": v.get("mode") == "live", "headers": auto_fill_headers(v["url"], v.get("headers"), hm), "yt_meta": None} if dry_run else resolve_media_url(v["url"], v.get("mode", "auto"), v.get("headers"), preferred_height=v.get("preferredHeight", 0), preferred_fps=v.get("preferredFps", 0), source_url=v.get("sourceUrl", ""), header_mode=hm, probe_recipe=recv)
         pv = probe0 if dry_run else ffprobe_media(rv["url"], rv["headers"], timeout=15)
+        if (not pv or not pv["has_video"]) and rv.get("yt_meta"):
+            pv = rv["yt_meta"]
         if pv and pv["has_video"]:
             resolved_videos.append((v, rv, pv))
         else:
@@ -1013,39 +1225,57 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, dis
         else:
             log(f"Peringatan: Gambar {idx + 1} tidak ditemukan/rusak (404) — dilewati bersih transparan.")
 
-    # 4. Prepare text files (ALL texts use textfile= for safety)
+    # 4. Prepare text files (ALL texts use textfile= + reload=1; 0-byte empty = 100% transparent)
     valid_texts = []
+    live_text_paths = {}
     font_file = find_font()
+    lt_map = live_texts if isinstance(live_texts, dict) else {}
     for idx, txt in enumerate(cfg.get("texts") or []):
         src_type = txt.get("sourceType", "static")
         tpath = WORK_DIR / f"text_{idx}.txt"
-        if src_type == "cloud":
+        tid = str(txt.get("id") or f"t{idx + 1}")
+        if src_type == "live":
+            init_val = lt_map[tid] if tid in lt_map else (txt.get("content") or "")
+            atomic_write_text(tpath, str(init_val).lstrip("\ufeff").strip())
+            live_text_paths[tid] = str(tpath)
+            valid_texts.append((txt, str(tpath)))
+        elif src_type == "cloud":
             curl = (txt.get("url") or "").strip()
             if not curl:
                 continue
             atomic_write_text(tpath, "")
-            text_syncer.register(curl, str(tpath))
+            iv = int(txt.get("syncInterval") or 5)
+            text_syncer.register(curl, str(tpath), interval=iv)
             valid_texts.append((txt, str(tpath)))
         else:
-            content = txt.get("content", "")
+            content = (txt.get("content") or "").strip()
             if not content:
                 continue
             atomic_write_text(tpath, content)
             valid_texts.append((txt, str(tpath)))
 
-    # 5. Resolve standalone BG audios (skip broken cleanly, supports quality & header fallback)
+    # 5. Resolve standalone BG audios (skip broken cleanly, supports probeRecipe, quality & header fallback)
     valid_bg_audios = []
-    for idx, au in enumerate(cfg.get("audios") or []):
+    for idx, au_raw in enumerate(cfg.get("audios") or []):
+        au = dict(au_raw)
         url = (au.get("url") or "").strip()
         if not url:
             continue
+        reca = au.get("probeRecipe") if (au.get("probeApplied") and isinstance(au.get("probeRecipe"), dict)) else None
+        if reca:
+            if reca.get("headerMode"):
+                au["headerMode"] = reca["headerMode"]
+            if isinstance(reca.get("headers"), dict) and reca["headers"]:
+                au["headers"] = reca["headers"]
         ahm = au.get("headerMode", "auto")
-        ra = {"url": url, "is_live": au.get("mode") == "live", "headers": auto_fill_headers(url, au.get("headers"), ahm)} if dry_run else resolve_media_url(
+        ra = {"url": url, "is_live": au.get("mode") == "live", "headers": auto_fill_headers(url, au.get("headers"), ahm), "yt_meta": None} if dry_run else resolve_media_url(
             url, au.get("mode", "auto"), au.get("headers"), is_audio_only=True,
             preferred_height=au.get("preferredHeight", 0), preferred_fps=au.get("preferredFps", 0),
-            source_url=au.get("sourceUrl", ""), header_mode=ahm
+            source_url=au.get("sourceUrl", ""), header_mode=ahm, probe_recipe=reca
         )
         pa = {"has_audio": True} if dry_run else ffprobe_media(ra["url"], ra["headers"], timeout=15)
+        if (not pa or not pa["has_audio"]) and not dry_run and ra.get("yt_meta"):
+            pa = ra["yt_meta"]
         if (not pa or not pa["has_audio"]) and not dry_run and ahm != "none":
             fb_ah = guess_fallback_headers(ra["url"], ra["headers"])
             if fb_ah:
@@ -1260,16 +1490,32 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, dis
             cur_v = f"v{step}"
             step += 1
 
-        # Apply texts (all via textfile= + reload=1)
+        # Apply texts (all via textfile= + reload=1 + expansion=none + accurate box alignment)
+        ff_caps = {"drawtext_text_align": True} if dry_run else probe_ffmpeg_caps()
         for idx, (txt, tpath) in enumerate(valid_texts):
             rect = txt.get("rect") or {"x": 5, "y": 82, "w": 90, "h": 12}
-            tx = int(round(out_w * float(rect.get("x", 5)) / 100.0))
-            ty = int(round(out_h * float(rect.get("y", 82)) / 100.0))
+            bx = int(round(out_w * float(rect.get("x", 5)) / 100.0))
+            by = int(round(out_h * float(rect.get("y", 82)) / 100.0))
+            bw = max(16, int(round(out_w * float(rect.get("w", 90)) / 100.0)))
+            bh = max(16, int(round(out_h * float(rect.get("h", 12)) / 100.0)))
             fsize = max(12, int(round(float(txt.get("fontSize", 32)) * (out_h / 720.0))))
             color = (txt.get("color") or "#ffffff").strip()
+            align = (txt.get("align") or "center").strip().lower()
             running = bool(txt.get("running", False))
             speed = max(20, int(txt.get("speed", 90)))
-            x_expr = f"w-mod(t*{speed}\\,w+tw)" if running else str(tx)
+            if running:
+                x_expr = f"w-mod(t*{speed}\\,w+tw)"
+                ta_part = ""
+            elif align == "left":
+                x_expr = str(bx)
+                ta_part = ":text_align=L" if ff_caps.get("drawtext_text_align") else ""
+            elif align == "right":
+                x_expr = f"{bx}+{bw}-tw"
+                ta_part = ":text_align=R" if ff_caps.get("drawtext_text_align") else ""
+            else:
+                x_expr = f"{bx}+({bw}-tw)/2"
+                ta_part = ":text_align=C" if ff_caps.get("drawtext_text_align") else ""
+            y_expr = f"{by}+({bh}-th)/2"
             box_part = ""
             if txt.get("box", False):
                 bcol = (txt.get("boxColor") or "black@0.55").strip()
@@ -1277,8 +1523,8 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, dis
             esc_path = tpath.replace("\\", "/").replace(":", "\\:")
             esc_font = font_file.replace("\\", "/").replace(":", "\\:")
             fc.append(
-                f"[{cur_v}]drawtext=fontfile={esc_font}:textfile={esc_path}:reload=1"
-                f":fontsize={fsize}:fontcolor={color}:x={x_expr}:y={ty}"
+                f"[{cur_v}]drawtext=fontfile={esc_font}:textfile={esc_path}:reload=1:expansion=none"
+                f":fontsize={fsize}:fontcolor={color}:x={x_expr}:y={y_expr}{ta_part}"
                 f":shadowcolor=black@0.7:shadowx=2:shadowy=2{box_part}[v{step}]"
             )
             cur_v = f"v{step}"
@@ -1378,6 +1624,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, dry_run=False, dis
         "is_live_primary": res0["is_live"],
         "streamlink_cmd": streamlink_cmd,
         "pipe_name": pipe_name,
+        "live_text_paths": live_text_paths,
         "diag": f"Src={src_kind} | Live={res0['is_live']} | Codec={probe0.get('vcodec') or '?'}/{probe0.get('acodec') or '?'} | SepAud={0 in video_sep_audios}" + (f" | WhyEnc={','.join(enc_reasons)}" if enc_reasons else ""),
     }
     return cmd, meta
@@ -1454,8 +1701,8 @@ def run_watchdog():
     ck_path, ck_names = setup_cookies_file()
     if ck_path:
         log(f"Cookie aktif dari Secrets: {', '.join(ck_names)} -> /tmp/cookies.txt")
-    log(f"HasProject Watchdog dimulai [Run #{run_number or '-'} | ID {run_id or '-'}]. Membaca Secret Gist...")
-    _, current_cfg = gist.fetch_config(use_etag=False)
+    log(f"HasStudio v5.0 Watchdog dimulai [Run #{run_number or '-'} | ID {run_id or '-'}]. Membaca Secret Gist...")
+    _, current_cfg, _, _ = gist.poll_all(use_etag=False)
     current_rev = int(current_cfg.get("revision", 1))
     session_name = (current_cfg.get("sessionName") or "").strip()
 
@@ -1490,7 +1737,7 @@ def run_watchdog():
             push_st("completed_limit", current_rev, {"session_name": session_name})
             break
 
-        text_syncer = CloudTextSyncer()
+        text_syncer = CloudTextSyncer(github_token=gist_token)
         proc = None
         sl_proc = None
         try:
@@ -1499,7 +1746,7 @@ def run_watchdog():
             disable_sl = (sl_fast_fails >= 2)
             if disable_sl:
                 log("Streamlink gagal cepat 2x — otomatis fallback ke FFmpeg langsung.")
-            cmd, meta = prepare_and_build_ffmpeg(current_cfg, text_syncer, progress_path, disable_streamlink=disable_sl)
+            cmd, meta = prepare_and_build_ffmpeg(current_cfg, text_syncer, progress_path, disable_streamlink=disable_sl, live_texts=gist.live_texts)
             text_syncer.start()
 
             eng_tag = f"{meta.get('pipe_name') or 'Streamlink'}+FFmpeg" if meta.get("streamlink_cmd") else "FFmpeg"
@@ -1570,8 +1817,8 @@ def run_watchdog():
                     kill_ffmpeg_cleanly(proc)
                     break
 
-                # Push lightweight telemetry snapshot every 20s
-                if (now - last_status_push) >= 20:
+                # Push lightweight telemetry snapshot every 120s (anti GitHub Secondary Rate Limit HTTP 403!)
+                if (now - last_status_push) >= 120:
                     last_status_push = now
                     push_st("live", current_rev, {
                         "session_name": session_name,
@@ -1584,14 +1831,27 @@ def run_watchdog():
                         "retries": retries,
                     })
 
-                # Poll Secret Gist with ETag for Hot-Swap (Restart Cepat)
-                if (now - last_gist_poll) >= GIST_POLL_SEC:
+                # Poll Secret Gist with ETag (1 shared request for BOTH Hot-Swap AND In-App Live Texts!)
+                live_tpaths = meta.get("live_text_paths") or {}
+                eff_poll_sec = GIST_POLL_SEC
+                if live_tpaths:
+                    live_ivs = [max(2, min(60, int(t.get("syncInterval") or 5))) for t in (current_cfg.get("texts") or []) if t.get("sourceType") == "live"]
+                    if live_ivs:
+                        eff_poll_sec = min(GIST_POLL_SEC, min(live_ivs))
+
+                if (now - last_gist_poll) >= eff_poll_sec:
                     last_gist_poll = now
                     try:
-                        changed, new_cfg = gist.fetch_config(use_etag=True)
+                        changed, new_cfg, texts_changed, lt_map = gist.poll_all(use_etag=True)
+                        if texts_changed and live_tpaths:
+                            for tid, tpath in live_tpaths.items():
+                                if tid in lt_map:
+                                    clean_lt = str(lt_map[tid] or "").lstrip("\ufeff").strip()
+                                    atomic_write_text(tpath, clean_lt)
+                            log("[LiveText] Teks live diperbarui instan tanpa restart FFmpeg.")
                         if changed and new_cfg:
                             if new_cfg.get("action") == "stop":
-                                log("Perintah STOP diterima dari aplikasi HasProject.")
+                                log("Perintah STOP diterima dari aplikasi HasStudio.")
                                 stop_requested = True
                                 kill_ffmpeg_cleanly(proc)
                                 break
@@ -1600,8 +1860,15 @@ def run_watchdog():
                                 log(f"Terdeteksi pembaruan sumber [Rev {new_rev}] — memvalidasi link baru sebelum ganti...")
                                 nvids = [v for v in (new_cfg.get("videos") or []) if (v.get("url") or "").strip()]
                                 if nvids:
-                                    nhm = nvids[0].get("headerMode", "auto")
-                                    nres = resolve_media_url(nvids[0]["url"], nvids[0].get("mode", "auto"), nvids[0].get("headers"), preferred_height=nvids[0].get("preferredHeight", 0), preferred_fps=nvids[0].get("preferredFps", 0), source_url=nvids[0].get("sourceUrl", ""), header_mode=nhm)
+                                    nv0 = dict(nvids[0])
+                                    nrec = nv0.get("probeRecipe") if (nv0.get("probeApplied") and isinstance(nv0.get("probeRecipe"), dict)) else None
+                                    if nrec:
+                                        if nrec.get("headerMode"):
+                                            nv0["headerMode"] = nrec["headerMode"]
+                                        if isinstance(nrec.get("headers"), dict) and nrec["headers"]:
+                                            nv0["headers"] = nrec["headers"]
+                                    nhm = nv0.get("headerMode", "auto")
+                                    nres = resolve_media_url(nv0["url"], nv0.get("mode", "auto"), nv0.get("headers"), preferred_height=nv0.get("preferredHeight", 0), preferred_fps=nv0.get("preferredFps", 0), source_url=nv0.get("sourceUrl", ""), header_mode=nhm, probe_recipe=nrec)
                                     is_tw_new = "twitch.tv/" in nres["url"].lower() and "/videos/" not in nres["url"].lower()
                                     if is_tw_new:
                                         nprobe = {"has_video": True, "width": 1920, "height": 1080}
@@ -1611,6 +1878,8 @@ def run_watchdog():
                                             nfb = guess_fallback_headers(nres["url"], nres["headers"])
                                             if nfb:
                                                 nprobe = ffprobe_media(nres["url"], nfb, timeout=15)
+                                        if (not nprobe or not nprobe["has_video"]) and (nres.get("yt_meta") or nres.get("ytdlp_pipe_cmd")):
+                                            nprobe = nres.get("yt_meta") or {"has_video": True, "width": 1280, "height": 720}
                                     if nprobe and nprobe["has_video"]:
                                         log(f"Link baru valid ({nprobe['width']}x{nprobe['height']}). Menjalankan Restart Cepat...")
                                         current_cfg = new_cfg
