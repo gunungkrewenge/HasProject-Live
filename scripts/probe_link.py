@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -86,7 +87,7 @@ def gist_headers(token: str) -> dict:
     return {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "HasStudio-Probe/4.9",
+        "User-Agent": "HasStudio-Probe/5.0",
     }
 
 
@@ -121,9 +122,16 @@ def normalize_cloud_url(url: str) -> str:
     m = re.match(r"https?://github\.com/([^/]+)/([^/]+)/blob/(.+)", u)
     if m:
         return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{m.group(3)}"
+    m = re.search(r"docs\.google\.com/document/d/([a-zA-Z0-9_-]+)", u)
+    if m:
+        return f"https://docs.google.com/document/d/{m.group(1)}/export?format=txt"
     m = re.search(r"drive\.google\.com/file/d/([a-zA-Z0-9_-]+)", u)
     if m:
         return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+    m = re.match(r"^(https?://(?:www\.)?dontpad\.com/.+?)/?$", u, re.IGNORECASE)
+    if m:
+        base = m.group(1)
+        return base if base.lower().endswith(".txt") else base + ".txt"
     if "dropbox.com" in u:
         if "dl=0" in u:
             return u.replace("dl=0", "dl=1")
@@ -161,12 +169,14 @@ def hdr_dict_to_http(h: dict) -> dict:
 
 
 def ffprobe_inspect(media_url: str, hdrs: dict = None) -> tuple:
-    cmd = ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams"]
-    hh = hdr_dict_to_http(hdrs)
-    if hh:
-        h_str = "".join(f"{k}: {v}\r\n" for k, v in hh.items() if v)
-        if h_str:
-            cmd += ["-headers", h_str]
+    cmd = ["ffprobe", "-v", "error", "-analyzeduration", "3000000", "-probesize", "3000000", "-print_format", "json", "-show_format", "-show_streams"]
+    if str(media_url).lower().startswith(("http://", "https://")):
+        hh = hdr_dict_to_http(hdrs)
+        if hh:
+            h_str = "".join(f"{k}: {v}\r\n" for k, v in hh.items() if v)
+            if h_str:
+                cmd += ["-headers", h_str]
+        cmd += ["-rw_timeout", "10000000"]
     cmd.append(media_url)
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=16)
@@ -329,7 +339,7 @@ def probe_text(url: str) -> dict:
             r = requests.get(u, headers=hdr_dict_to_http(hdrs), timeout=14, allow_redirects=True)
             ms = int((time.monotonic() - t0) * 1000)
             if r.status_code == 200:
-                txt = (r.text or "").strip()
+                txt = (r.text or "").lstrip("\ufeff").strip()
                 snippet = txt[:220] + ("..." if len(txt) > 220 else "")
                 steps.append({"step": label, "ok": True, "note": f"HTTP 200 ({ms}ms) • {len(txt)} karakter"})
                 return {
@@ -350,7 +360,7 @@ def probe_media(url: str, kind: str = "video") -> dict:
     audio_only = (kind == "audio")
     steps = []
     ck_path, ck_names = setup_cookies_file()
-    fmt = "bestaudio[ext=m4a]/bestaudio/best" if audio_only else "b[protocol*=m3u8]/best[ext=mp4]/b"
+    fmt = "bestaudio[ext=m4a]/bestaudio/best" if audio_only else "b[height<=1080][protocol*=m3u8]/b[protocol*=m3u8]/best[height<=1080][ext=mp4]/b"
     low = u.lower()
     winner = None
 
@@ -385,7 +395,7 @@ def probe_media(url: str, kind: str = "video") -> dict:
     for label, use_ck, use_imp, yt_cli in yt_trials:
         if winner:
             break
-        cmd = ["yt-dlp", "--no-warnings", "--no-playlist", "--js-runtimes", "node"]
+        cmd = ["yt-dlp", "--no-warnings", "--no-playlist"] + (["--js-runtimes", "node"] if shutil.which("node") else [])
         if use_imp:
             cmd += ["--impersonate", "chrome"]
         if yt_cli:
