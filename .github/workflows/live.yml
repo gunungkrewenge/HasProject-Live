@@ -98,6 +98,8 @@ jobs:
           COOKIE_X: ${{ secrets.COOKIE_X }}
           COOKIE_KICK: ${{ secrets.COOKIE_KICK }}
           COOKIE_IG: ${{ secrets.COOKIE_IG }}
+          COOKIE_VIDIO: ${{ secrets.COOKIE_VIDIO }}
+          COOKIE_STREAM: ${{ secrets.COOKIE_STREAM }}
           COOKIE_OTHER: ${{ secrets.COOKIE_OTHER }}
         run: |
           if [ -z "$APP_SECRET" ]; then
