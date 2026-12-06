@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-HasStudio v5.1 Watchdog & FFmpeg 9.1 GPL Orchestrator
+HasStudio v5.1.7 Watchdog & FFmpeg 9.1 GPL Orchestrator
 Supports GitHub Actions (5h50m safe margin) & VPS / Cloud Shell (unlimited 24/7).
-Upgrades in v5.1:
+Upgrades in v5.1.7:
 - Live without video (Image / GIF / Text / Solid / Drawing / Color Canvas + auto anullsrc)
 - Unified Z-Index rendering for video, image/GIF/WebP/APNG, solid shapes, drawing, text, blur
 - Universal magic-bytes proxy detection (#EXTM3U / <MPD / media) + -allowed_extensions ALL
@@ -91,7 +91,7 @@ LOG_LOCK = threading.Lock()
 
 
 
-# === HASSTUDIO v5.1.6 TIKTOK DIRECT API RESOLVER ===
+# === HASSTUDIO v5.1.7 TIKTOK DIRECT API RESOLVER (CURL_CFFI + URLLIB) ===
 def _hs_is_tiktok_page(url):
     if not url or not isinstance(url, str):
         return False
@@ -147,6 +147,11 @@ def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
     if not _hs_is_tiktok_page(url):
         return res
     import urllib.request as _ur
+    try:
+        from curl_cffi import requests as _cffi_req
+    except Exception:
+        _cffi_req = None
+
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ck_hdr = _hs_parse_cookie_header(os.environ.get("COOKIE_TIKTOK", ""), "tiktok")
     if not ck_hdr and cookie_file and os.path.exists(cookie_file):
@@ -154,12 +159,18 @@ def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
             ck_hdr = _hs_parse_cookie_header(open(cookie_file, "r", encoding="utf-8", errors="ignore").read(), "tiktok")
         except Exception:
             pass
-    base_h = {"User-Agent": ua, "Referer": "https://www.tiktok.com/", "Origin": "https://www.tiktok.com"}
+    base_h = {"User-Agent": ua, "Referer": "https://www.tiktok.com/", "Origin": "https://www.tiktok.com", "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"}
     ck_h = dict(base_h)
     if ck_hdr:
         ck_h["Cookie"] = ck_hdr
 
     def _get(u, hdrs, n=250000):
+        if _cffi_req is not None:
+            try:
+                r = _cffi_req.get(u, headers=hdrs, impersonate="chrome", timeout=15, allow_redirects=True)
+                return r.status_code, str(r.url), (r.content or b"")[:n]
+            except Exception:
+                pass
         req = _ur.Request(u, headers=hdrs)
         with _ur.urlopen(req, timeout=15) as r:
             return r.status, r.geturl(), r.read(n)
@@ -168,8 +179,9 @@ def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
     user = m.group(1) if m else ""
     if not user:
         try:
-            _, fu, body = _get(url, ck_h if ck_hdr else base_h, 80000)
-            m = re.search(r"/@([^/?#]+)", fu) or re.search(r'"uniqueId"\s*:\s*"([^"]+)"', body.decode("utf-8", "ignore"))
+            _, fu, body = _get(url, ck_h if ck_hdr else base_h, 120000)
+            txt_b = body.decode("utf-8", "ignore")
+            m = re.search(r"/@([^/?#]+)", fu) or re.search(r'"uniqueId"\s*:\s*"([^"]+)"', txt_b) or re.search(r'tiktok\.com/@([^/?#"\\]+)', txt_b)
             if m:
                 user = m.group(1)
         except Exception as e:
@@ -186,17 +198,17 @@ def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
     last_err = ""
     for used_ck, hdrs in attempts:
         try:
-            _, _, body2 = _get(api_url, hdrs, 600000)
+            st_http, _, body2 = _get(api_url, hdrs, 600000)
             data = json.loads(body2.decode("utf-8", "ignore"))
         except Exception as e:
-            last_err = str(e)
+            last_err = f"api_err={e}"
             continue
         lr = (data.get("data") or {}).get("liveRoom") or {}
         st = lr.get("status")
         res["room_status"] = st
         raw_sd = ((lr.get("streamData") or {}).get("pull_data") or {}).get("stream_data") or ""
         if not raw_sd:
-            last_err = f"statusCode={data.get('statusCode')} room_status={st}"
+            last_err = f"http={st_http} statusCode={data.get('statusCode')} room_status={st}"
             continue
         try:
             sd = json.loads(raw_sd).get("data", {})
@@ -236,7 +248,8 @@ def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
                 matched = [c for c in pool if c[3] > 0 and c[3] <= ph]
                 if matched:
                     return matched[0]
-            return pool[0]
+            h264 = [c for c in pool if "264" in str(c[2]).lower() or "avc" in str(c[2]).lower()]
+            return h264[0] if h264 else pool[0]
         chosen = _pick(cands_hls)
         proto = "hls"
         if not chosen:
@@ -926,7 +939,7 @@ def _parse_yt_meta_line(line):
 
 
 def run_ytdlp_resolve(page_url, fmt_str, hmode, hdr, raw_headers_dict=None, extra_args=None, use_cookies=True, use_impersonate=False):
-    # v5.1.6-tiktok-wd-hook
+    # v5.1.7-tiktok-wd-hook
     if _hs_is_tiktok_page(page_url):
         _tt = resolve_tiktok_live_api(page_url)
         if _tt.get('ok') and _tt.get('url'):
@@ -1728,7 +1741,7 @@ def resolve_local_or_url_asset(item, dest_raw):
 
 
 # ==============================================================================
-# MASTER FFMPEG COMMAND BUILDER (v5.1)
+# MASTER FFMPEG COMMAND BUILDER (v5.1.7)
 # ==============================================================================
 def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink=False, live_texts=None, live_images=None):
     WORK_DIR.mkdir(parents=True, exist_ok=True)
@@ -1747,6 +1760,9 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
     bg_color_ff = hex_to_ffcolor(canvas.get("bgColor", "#000000"), "0x000000")
 
     videos_cfg = [v for v in (cfg.get("videos") or []) if (v.get("url") or "").strip()]
+    # v5.1.7-tiktok-wd-hook
+    _hs_preprocess_tiktok_videos(videos_cfg, cookie_file='/tmp/cookies.txt')
+
     images_cfg = [im for im in (cfg.get("images") or []) if (im.get("url") or "").strip() or (im.get("localAssetId") or "").strip() or im.get("liveUpdate")]
     solids_cfg = list(cfg.get("solids") or [])
     drawings_cfg = list(cfg.get("drawings") or [])
@@ -2591,7 +2607,7 @@ def run_watchdog():
     ck_path, ck_names = setup_cookies_file()
     if ck_path:
         log(f"Cookie aktif dari Secrets: {', '.join(ck_names)}")
-    log(f"HasStudio v5.1 Watchdog dimulai [{SERVER_MODE.upper()} | Run #{run_number or '-'}]. Membaca Secret Gist...")
+    log(f"HasStudio v5.1.7 Watchdog dimulai [{SERVER_MODE.upper()} | Run #{run_number or '-'}]. Membaca Secret Gist...")
 
     _, current_cfg, _, _, _, _ = gist.poll_all(use_etag=False)
     current_rev = int(current_cfg.get("revision", 1))
@@ -2832,7 +2848,7 @@ def run_watchdog():
         push_st("reconnecting", current_rev, {"session_name": session_name, "retries": retries})
         time.sleep(retry_delay)
 
-    log("HasStudio v5.1 Watchdog selesai dengan bersih.")
+    log("HasStudio v5.1.7 Watchdog selesai dengan bersih.")
 
 
 if __name__ == "__main__":
