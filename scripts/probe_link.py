@@ -61,6 +61,181 @@ HEADER_CANDIDATES = [
 ]
 
 
+
+# === HASSTUDIO v5.1.6 TIKTOK DIRECT API RESOLVER ===
+def _hs_is_tiktok_page(url):
+    if not url or not isinstance(url, str):
+        return False
+    low = url.strip().lower()
+    if not any(d in low for d in ("tiktok.com/", "vt.tiktok.com/", "vm.tiktok.com/")):
+        return False
+    if any(x in low for x in ("tiktokcdn.com", ".m3u8", ".flv", "/video/", "/photo/")):
+        return False
+    return True
+
+def _hs_parse_cookie_header(raw_text, domain_filter="tiktok"):
+    if not raw_text:
+        return ""
+    raw = str(raw_text).strip()
+    if not raw:
+        return ""
+    if raw[:1] in "[{":
+        try:
+            obj = json.loads(raw)
+            items = obj if isinstance(obj, list) else obj.get("cookies", [])
+            pairs = []
+            for c in items:
+                if not isinstance(c, dict) or not c.get("name"):
+                    continue
+                dom = str(c.get("domain") or "").lower()
+                if domain_filter and dom and domain_filter not in dom:
+                    continue
+                pairs.append(f"{c['name']}={c.get('value', '')}")
+            if pairs:
+                return "; ".join(pairs)
+        except Exception:
+            pass
+    pairs = []
+    for ln in raw.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = ln.split("\t")
+        if len(parts) >= 7:
+            dom = parts[0].lower()
+            if domain_filter and dom and domain_filter not in dom:
+                continue
+            pairs.append(f"{parts[5]}={parts[6]}")
+    if pairs:
+        return "; ".join(pairs)
+    first = raw.splitlines()[0].strip()
+    if "=" in first and "\t" not in first:
+        return first
+    return ""
+
+def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
+    res = {"ok": False, "url": "", "proto": "", "quality": "", "vcodec": "", "user": "", "used_cookie": False, "room_status": None, "error": ""}
+    if not _hs_is_tiktok_page(url):
+        return res
+    import urllib.request as _ur
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ck_hdr = _hs_parse_cookie_header(os.environ.get("COOKIE_TIKTOK", ""), "tiktok")
+    if not ck_hdr and cookie_file and os.path.exists(cookie_file):
+        try:
+            ck_hdr = _hs_parse_cookie_header(open(cookie_file, "r", encoding="utf-8", errors="ignore").read(), "tiktok")
+        except Exception:
+            pass
+    base_h = {"User-Agent": ua, "Referer": "https://www.tiktok.com/", "Origin": "https://www.tiktok.com"}
+    ck_h = dict(base_h)
+    if ck_hdr:
+        ck_h["Cookie"] = ck_hdr
+
+    def _get(u, hdrs, n=250000):
+        req = _ur.Request(u, headers=hdrs)
+        with _ur.urlopen(req, timeout=15) as r:
+            return r.status, r.geturl(), r.read(n)
+
+    m = re.search(r"/@([^/?#]+)", url)
+    user = m.group(1) if m else ""
+    if not user:
+        try:
+            _, fu, body = _get(url, ck_h if ck_hdr else base_h, 80000)
+            m = re.search(r"/@([^/?#]+)", fu) or re.search(r'"uniqueId"\s*:\s*"([^"]+)"', body.decode("utf-8", "ignore"))
+            if m:
+                user = m.group(1)
+        except Exception as e:
+            res["error"] = f"Redirect TikTok gagal: {e}"
+            return res
+    if not user:
+        res["error"] = "Username TikTok tidak ditemukan"
+        return res
+    res["user"] = user
+
+    api_url = f"https://www.tiktok.com/api-live/user/room/?aid=1988&sourceType=54&uniqueId={user}"
+    attempts = [(True, ck_h)] if ck_hdr else []
+    attempts.append((False, base_h))
+    last_err = ""
+    for used_ck, hdrs in attempts:
+        try:
+            _, _, body2 = _get(api_url, hdrs, 600000)
+            data = json.loads(body2.decode("utf-8", "ignore"))
+        except Exception as e:
+            last_err = str(e)
+            continue
+        lr = (data.get("data") or {}).get("liveRoom") or {}
+        st = lr.get("status")
+        res["room_status"] = st
+        raw_sd = ((lr.get("streamData") or {}).get("pull_data") or {}).get("stream_data") or ""
+        if not raw_sd:
+            last_err = f"statusCode={data.get('statusCode')} room_status={st}"
+            continue
+        try:
+            sd = json.loads(raw_sd).get("data", {})
+        except Exception as e:
+            last_err = f"JSON stream_data invalid: {e}"
+            continue
+        order = ["origin", "uhd_60", "uhd", "hd_60", "hd", "sd2", "sd1", "sd", "ld"]
+        keys = [k for k in order if k in sd] + [k for k in sd.keys() if k not in order and k != "ao"]
+        if "ao" in sd:
+            keys.append("ao")
+        cands_hls, cands_flv = [], []
+        for q in keys:
+            mn = (sd.get(q) or {}).get("main") or {}
+            hls = (mn.get("hls") or "").strip()
+            flv = (mn.get("flv") or "").strip()
+            vc = "?"
+            h_px = 0
+            try:
+                sp = json.loads(mn.get("sdk_params") or "{}")
+                vc = sp.get("VCodec") or sp.get("vcodec") or "?"
+                rm = re.search(r"(\d+)\s*[xX]\s*(\d+)", str(sp.get("resolution") or ""))
+                if rm:
+                    h_px = min(int(rm.group(1)), int(rm.group(2)))
+            except Exception:
+                pass
+            if hls:
+                cands_hls.append((q, hls, vc, h_px))
+            if flv:
+                cands_flv.append((q, flv, vc, h_px))
+        def _pick(cands):
+            vids = [c for c in cands if c[0] != "ao"]
+            pool = vids if vids else cands
+            if not pool:
+                return None
+            ph = int(preferred_height or 0)
+            if ph > 0:
+                matched = [c for c in pool if c[3] > 0 and c[3] <= ph]
+                if matched:
+                    return matched[0]
+            return pool[0]
+        chosen = _pick(cands_hls)
+        proto = "hls"
+        if not chosen:
+            chosen = _pick(cands_flv)
+            proto = "flv"
+        if chosen:
+            res.update({"ok": True, "quality": chosen[0], "url": chosen[1], "vcodec": chosen[2], "proto": proto, "used_cookie": used_ck, "error": ""})
+            return res
+    res["error"] = last_err or "Stream TikTok tidak ditemukan"
+    return res
+
+def _hs_preprocess_tiktok_videos(videos, cookie_file=None):
+    if not isinstance(videos, list):
+        return
+    for v in videos:
+        if not isinstance(v, dict):
+            continue
+        orig = v.get("_orig_tiktok_url") or v.get("url") or ""
+        if _hs_is_tiktok_page(orig):
+            v["_orig_tiktok_url"] = orig
+            tt = resolve_tiktok_live_api(orig, cookie_file=cookie_file, preferred_height=v.get("preferredHeight") or 0)
+            if tt.get("ok") and tt.get("url"):
+                v["url"] = tt["url"]
+                print(f"[TikTok-API] @{tt['user']} -> {tt['quality']} ({tt['proto']}/{tt['vcodec']}) cookie={tt['used_cookie']}", flush=True)
+            elif tt.get("error"):
+                print(f"[TikTok-API] fallback yt-dlp ({tt['error']})", flush=True)
+# === END TIKTOK DIRECT API RESOLVER ===
+
 def log(msg: str):
     print(f"[Probe {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
