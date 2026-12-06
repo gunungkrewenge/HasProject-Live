@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-HasStudio v5.1.7 Watchdog & FFmpeg 9.1 GPL Orchestrator
+HasStudio v5.1.8 Watchdog & FFmpeg 9.1 GPL Orchestrator
 Supports GitHub Actions (5h50m safe margin) & VPS / Cloud Shell (unlimited 24/7).
-Upgrades in v5.1.7:
+Upgrades in v5.1.8:
 - Live without video (Image / GIF / Text / Solid / Drawing / Color Canvas + auto anullsrc)
 - Unified Z-Index rendering for video, image/GIF/WebP/APNG, solid shapes, drawing, text, blur
 - Universal magic-bytes proxy detection (#EXTM3U / <MPD / media) + -allowed_extensions ALL
@@ -91,7 +91,7 @@ LOG_LOCK = threading.Lock()
 
 
 
-# === HASSTUDIO v5.1.7 TIKTOK DIRECT API RESOLVER (CURL_CFFI + URLLIB) ===
+# === HASSTUDIO v5.1.8 TIKTOK DIRECT API RESOLVER (CURL_CFFI + WEBCAST FALLBACK) ===
 def _hs_is_tiktok_page(url):
     if not url or not isinstance(url, str):
         return False
@@ -142,8 +142,53 @@ def _hs_parse_cookie_header(raw_text, domain_filter="tiktok"):
         return first
     return ""
 
+def _hs_extract_tt_candidates(raw_sd, stream_url_obj=None):
+    cands_hls, cands_flv = [], []
+    if raw_sd:
+        try:
+            sd = json.loads(raw_sd).get("data", {})
+            order = ["origin", "uhd_60", "uhd", "hd_60", "hd", "sd2", "sd1", "sd", "ld"]
+            keys = [k for k in order if k in sd] + [k for k in sd.keys() if k not in order and k != "ao"]
+            if "ao" in sd:
+                keys.append("ao")
+            for q in keys:
+                mn = (sd.get(q) or {}).get("main") or {}
+                hls = (mn.get("hls") or "").strip()
+                flv = (mn.get("flv") or "").strip()
+                vc = "?"
+                h_px = 0
+                try:
+                    sp = json.loads(mn.get("sdk_params") or "{}")
+                    vc = sp.get("VCodec") or sp.get("vcodec") or "?"
+                    rm = re.search(r"(\d+)\s*[xX]\s*(\d+)", str(sp.get("resolution") or ""))
+                    if rm:
+                        h_px = min(int(rm.group(1)), int(rm.group(2)))
+                except Exception:
+                    pass
+                if hls:
+                    cands_hls.append((q, hls, vc, h_px))
+                if flv:
+                    cands_flv.append((q, flv, vc, h_px))
+        except Exception:
+            pass
+    if isinstance(stream_url_obj, dict):
+        hmap = stream_url_obj.get("hls_pull_url_map") or {}
+        if isinstance(hmap, dict):
+            for q, u in hmap.items():
+                if isinstance(u, str) and u.startswith("http"):
+                    cands_hls.append((str(q).lower(), u.strip(), "h264", 0))
+        h1 = (stream_url_obj.get("hls_pull_url") or "").strip()
+        if h1.startswith("http"):
+            cands_hls.append(("hls_pull", h1, "h264", 0))
+        fmap = stream_url_obj.get("flv_pull_url") or {}
+        if isinstance(fmap, dict):
+            for q, u in fmap.items():
+                if isinstance(u, str) and u.startswith("http"):
+                    cands_flv.append((str(q).lower(), u.strip(), "h264", 0))
+    return cands_hls, cands_flv
+
 def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
-    res = {"ok": False, "url": "", "proto": "", "quality": "", "vcodec": "", "user": "", "used_cookie": False, "room_status": None, "error": ""}
+    res = {"ok": False, "url": "", "proto": "", "quality": "", "vcodec": "", "user": "", "room_id": "", "source": "", "used_cookie": False, "room_status": None, "error": ""}
     if not _hs_is_tiktok_page(url):
         return res
     import urllib.request as _ur
@@ -164,16 +209,23 @@ def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
     if ck_hdr:
         ck_h["Cookie"] = ck_hdr
 
-    def _get(u, hdrs, n=250000):
+    def _get(u, hdrs, n=300000, tout=12):
         if _cffi_req is not None:
             try:
-                r = _cffi_req.get(u, headers=hdrs, impersonate="chrome", timeout=15, allow_redirects=True)
+                r = _cffi_req.get(u, headers=hdrs, impersonate="chrome", timeout=tout, allow_redirects=True)
                 return r.status_code, str(r.url), (r.content or b"")[:n]
             except Exception:
                 pass
         req = _ur.Request(u, headers=hdrs)
-        with _ur.urlopen(req, timeout=15) as r:
+        with _ur.urlopen(req, timeout=tout) as r:
             return r.status, r.geturl(), r.read(n)
+
+    def _probe_alive(cand_u, hdrs):
+        try:
+            st, _, b = _get(cand_u, hdrs, n=4096, tout=5)
+            return st == 200 and len(b) >= 64
+        except Exception:
+            return False
 
     m = re.search(r"/@([^/?#]+)", url)
     user = m.group(1) if m else ""
@@ -196,6 +248,11 @@ def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
     attempts = [(True, ck_h)] if ck_hdr else []
     attempts.append((False, base_h))
     last_err = ""
+    room_id = ""
+    cands_hls, cands_flv = [], []
+    used_ck_win = False
+    src_win = ""
+
     for used_ck, hdrs in attempts:
         try:
             st_http, _, body2 = _get(api_url, hdrs, 600000)
@@ -203,61 +260,73 @@ def resolve_tiktok_live_api(url, cookie_file=None, preferred_height=0):
         except Exception as e:
             last_err = f"api_err={e}"
             continue
-        lr = (data.get("data") or {}).get("liveRoom") or {}
+        d_obj = data.get("data") or {}
+        lr = d_obj.get("liveRoom") or {}
+        u_obj = d_obj.get("user") or {}
         st = lr.get("status")
         res["room_status"] = st
+        rid = str(lr.get("roomId") or u_obj.get("roomId") or d_obj.get("roomId") or "").strip()
+        if rid and rid != "0":
+            room_id = rid
+            res["room_id"] = room_id
         raw_sd = ((lr.get("streamData") or {}).get("pull_data") or {}).get("stream_data") or ""
-        if not raw_sd:
-            last_err = f"http={st_http} statusCode={data.get('statusCode')} room_status={st}"
-            continue
-        try:
-            sd = json.loads(raw_sd).get("data", {})
-        except Exception as e:
-            last_err = f"JSON stream_data invalid: {e}"
-            continue
-        order = ["origin", "uhd_60", "uhd", "hd_60", "hd", "sd2", "sd1", "sd", "ld"]
-        keys = [k for k in order if k in sd] + [k for k in sd.keys() if k not in order and k != "ao"]
-        if "ao" in sd:
-            keys.append("ao")
-        cands_hls, cands_flv = [], []
-        for q in keys:
-            mn = (sd.get(q) or {}).get("main") or {}
-            hls = (mn.get("hls") or "").strip()
-            flv = (mn.get("flv") or "").strip()
-            vc = "?"
-            h_px = 0
-            try:
-                sp = json.loads(mn.get("sdk_params") or "{}")
-                vc = sp.get("VCodec") or sp.get("vcodec") or "?"
-                rm = re.search(r"(\d+)\s*[xX]\s*(\d+)", str(sp.get("resolution") or ""))
-                if rm:
-                    h_px = min(int(rm.group(1)), int(rm.group(2)))
-            except Exception:
-                pass
-            if hls:
-                cands_hls.append((q, hls, vc, h_px))
-            if flv:
-                cands_flv.append((q, flv, vc, h_px))
-        def _pick(cands):
-            vids = [c for c in cands if c[0] != "ao"]
-            pool = vids if vids else cands
-            if not pool:
-                return None
-            ph = int(preferred_height or 0)
-            if ph > 0:
-                matched = [c for c in pool if c[3] > 0 and c[3] <= ph]
-                if matched:
-                    return matched[0]
-            h264 = [c for c in pool if "264" in str(c[2]).lower() or "avc" in str(c[2]).lower()]
-            return h264[0] if h264 else pool[0]
-        chosen = _pick(cands_hls)
-        proto = "hls"
-        if not chosen:
-            chosen = _pick(cands_flv)
-            proto = "flv"
-        if chosen:
-            res.update({"ok": True, "quality": chosen[0], "url": chosen[1], "vcodec": chosen[2], "proto": proto, "used_cookie": used_ck, "error": ""})
-            return res
+        h_list, f_list = _hs_extract_tt_candidates(raw_sd, lr.get("stream_url"))
+        if h_list or f_list:
+            cands_hls, cands_flv, used_ck_win, src_win = h_list, f_list, used_ck, "api-live"
+            break
+        last_err = f"api-live http={st_http} sc={data.get('statusCode')} st={st} rid={room_id or '-'}"
+
+    if not (cands_hls or cands_flv) and room_id:
+        wc_urls = [
+            f"https://webcast.tiktok.com/webcast/room/info/?aid=1988&room_id={room_id}",
+            f"https://webcast-va.tiktokv.com/webcast/room/info/?aid=1988&room_id={room_id}",
+        ]
+        for wc_u in wc_urls:
+            if cands_hls or cands_flv:
+                break
+            for used_ck, hdrs in attempts:
+                try:
+                    st_wc, _, b_wc = _get(wc_u, hdrs, 600000)
+                    j_wc = json.loads(b_wc.decode("utf-8", "ignore"))
+                except Exception as e:
+                    last_err = f"webcast_err={e}"
+                    continue
+                d_wc = j_wc.get("data") or {}
+                su = d_wc.get("stream_url") or {}
+                raw_sd2 = (((su.get("live_core_sdk_data") or {}).get("pull_data") or {}).get("stream_data")) or ""
+                h_list, f_list = _hs_extract_tt_candidates(raw_sd2, su)
+                if h_list or f_list:
+                    cands_hls, cands_flv, used_ck_win, src_win = h_list, f_list, used_ck, "webcast-info"
+                    break
+                last_err = f"webcast http={st_wc} sc={j_wc.get('status_code')} rid={room_id}"
+
+    def _sort_pool(cands):
+        vids = [c for c in cands if c[0] != "ao"]
+        pool = vids if vids else cands
+        ph = int(preferred_height or 0)
+        def _rank(c):
+            q, u, vc, h_px = c
+            is_h264 = 0 if ("264" in str(vc).lower() or "avc" in str(vc).lower()) else 1
+            h_ok = 0 if (ph <= 0 or (h_px > 0 and h_px <= ph)) else 1
+            return (h_ok, is_h264)
+        return sorted(pool, key=_rank)
+
+    ordered = [("hls", c) for c in _sort_pool(cands_hls)] + [("flv", c) for c in _sort_pool(cands_flv)]
+    if ordered:
+        chosen_pair = None
+        for proto, c in ordered[:6]:
+            if _probe_alive(c[1], base_h) or (ck_hdr and _probe_alive(c[1], ck_h)):
+                chosen_pair = (proto, c)
+                break
+        if not chosen_pair:
+            chosen_pair = ordered[0]
+        proto, chosen = chosen_pair
+        res.update({
+            "ok": True, "quality": chosen[0], "url": chosen[1], "vcodec": chosen[2],
+            "proto": proto, "source": src_win, "used_cookie": used_ck_win, "error": ""
+        })
+        return res
+
     res["error"] = last_err or "Stream TikTok tidak ditemukan"
     return res
 
@@ -273,7 +342,7 @@ def _hs_preprocess_tiktok_videos(videos, cookie_file=None):
             tt = resolve_tiktok_live_api(orig, cookie_file=cookie_file, preferred_height=v.get("preferredHeight") or 0)
             if tt.get("ok") and tt.get("url"):
                 v["url"] = tt["url"]
-                print(f"[TikTok-API] @{tt['user']} -> {tt['quality']} ({tt['proto']}/{tt['vcodec']}) cookie={tt['used_cookie']}", flush=True)
+                print(f"[TikTok-API] @{tt['user']} via {tt['source']} -> {tt['quality']} ({tt['proto']}/{tt['vcodec']}) cookie={tt['used_cookie']}", flush=True)
             elif tt.get("error"):
                 print(f"[TikTok-API] fallback yt-dlp ({tt['error']})", flush=True)
 # === END TIKTOK DIRECT API RESOLVER ===
@@ -939,7 +1008,7 @@ def _parse_yt_meta_line(line):
 
 
 def run_ytdlp_resolve(page_url, fmt_str, hmode, hdr, raw_headers_dict=None, extra_args=None, use_cookies=True, use_impersonate=False):
-    # v5.1.7-tiktok-wd-hook
+    # v5.1.8-tiktok-wd-hook
     if _hs_is_tiktok_page(page_url):
         _tt = resolve_tiktok_live_api(page_url)
         if _tt.get('ok') and _tt.get('url'):
@@ -955,7 +1024,7 @@ def run_ytdlp_resolve(page_url, fmt_str, hmode, hdr, raw_headers_dict=None, extr
     if extra_args:
         cmd += list(extra_args)
     cmd += ["-f", fmt_str]
-    if hmode != "none":
+    if hmode != "none" and not is_youtube_page_url(page_url):
         if hdr.get("referer"):
             cmd += ["--add-header", f"Referer:{hdr['referer']}"]
         if hdr.get("userAgent"):
@@ -980,6 +1049,49 @@ def run_ytdlp_resolve(page_url, fmt_str, hmode, hdr, raw_headers_dict=None, extr
             det_live = (ln.lower() == "true")
     return bool(urls), det_live, urls, "", yt_meta
 
+
+# === HASSTUDIO YOUTUBE 403 VERIFIER & HEADER GUARD ===
+def _hs_test_stream_http_ok(test_url, hdr_dict=None, timeout=8):
+    if not test_url or not str(test_url).lower().startswith(("http://", "https://")):
+        return True, 200
+    import urllib.request as _ur
+    import urllib.error as _ue
+    req_h = {"Range": "bytes=0-1023"}
+    if isinstance(hdr_dict, dict):
+        if hdr_dict.get("userAgent"):
+            req_h["User-Agent"] = hdr_dict["userAgent"]
+        if hdr_dict.get("referer"):
+            req_h["Referer"] = hdr_dict["referer"]
+        if hdr_dict.get("origin"):
+            req_h["Origin"] = hdr_dict["origin"]
+        if hdr_dict.get("cookie"):
+            req_h["Cookie"] = hdr_dict["cookie"]
+    try:
+        req = _ur.Request(test_url, headers=req_h)
+        with _ur.urlopen(req, timeout=timeout) as r:
+            code = getattr(r, "status", 200)
+            r.read(64)
+            return (200 <= code < 400), code
+    except _ue.HTTPError as he:
+        return False, int(getattr(he, "code", 0) or 0)
+    except Exception:
+        return False, 0
+
+def _hs_pick_working_yt_headers(media_url, cur_hdr):
+    low = str(media_url or "").lower()
+    if "googlevideo.com" not in low:
+        return True, cur_hdr
+    cands = [{}]
+    if isinstance(cur_hdr, dict) and cur_hdr.get("userAgent"):
+        cands.append({"userAgent": cur_hdr["userAgent"]})
+    if cur_hdr:
+        cands.append(cur_hdr)
+    for h_try in cands:
+        ok, _ = _hs_test_stream_http_ok(media_url, h_try, timeout=7)
+        if ok:
+            return True, h_try
+    return False, {}
+# === END YOUTUBE 403 VERIFIER ===
 
 def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, preferred_height=0, preferred_fps=0, source_url="", header_mode="auto", probe_recipe=None):
     url = normalize_cloud_url(url)
@@ -1053,6 +1165,30 @@ def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, 
                         detected_live, resolved_urls, yt_meta = dl_r, u_r, ym_r or yt_meta
                         break
 
+
+            # v5.1.8-yt-403-guard: Verifikasi link YouTube/googlevideo bebas 403 sebelum ke FFmpeg
+            if is_yt and resolved_urls:
+                _ok_yt, _best_h = _hs_pick_working_yt_headers(resolved_urls[0], hdr)
+                if _ok_yt:
+                    hdr = _best_h
+                else:
+                    log("YouTube URL utama kena 403, mencoba rotasi client/format alternatif...")
+                    _alt_trials = [
+                        ('youtube:player_client=web_safari,mweb', fmt_hls if not is_audio_only else fmt_main, bool(rec_use_ck)),
+                        ('youtube:player_client=ios,mweb', fmt_main, False),
+                        ('youtube:player_client=android_vr,web', fmt_main, False),
+                        ('youtube:player_client=web_safari,tv', fmt_hls, bool(rec_use_ck)),
+                        ('youtube:player_client=web', fmt_main, bool(rec_use_ck)),
+                    ]
+                    for _cli, _f_try, _ck_try in _alt_trials:
+                        _ok2, _dl2, _u2, _, _ym2 = run_ytdlp_resolve(url, _f_try, 'none', {}, None, extra_args=['--extractor-args', _cli], use_cookies=_ck_try, use_impersonate=False)
+                        if _ok2 and _u2:
+                            _ok_h2, _bh2 = _hs_pick_working_yt_headers(_u2[0], {})
+                            if _ok_h2:
+                                detected_live, resolved_urls, yt_meta, hdr = _dl2, _u2, (_ym2 or yt_meta), _bh2
+                                log(f"YouTube fallback 200 OK via {_cli} (hls={is_hls_url(_u2[0])})")
+                                break
+
             if resolved_urls:
                 url = resolved_urls[0]
                 if len(resolved_urls) >= 2 and not is_audio_only:
@@ -1099,10 +1235,10 @@ def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, 
 
 
 def ffprobe_media(url, headers_dict=None, timeout=18):
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-allowed_extensions", "ALL",
-        "-allowed_segment_extensions", "ALL",
+    cmd = ["ffprobe", "-v", "error"]
+    if is_hls_url(url):
+        cmd += ["-allowed_extensions", "ALL", "-allowed_segment_extensions", "ALL"]
+    cmd += [
         "-analyzeduration", "3000000",
         "-probesize", "3000000",
         "-print_format", "json",
@@ -1620,7 +1756,7 @@ def add_input_flags(cmd, path_or_url, is_live, loop_vod, headers_dict, reconnect
     hls = http and (force_hls or is_hls_url(path_or_url))
     caps = probe_ffmpeg_caps()
     cmd += ["-fflags", "+genpts+discardcorrupt"]
-    if http:
+    if hls:
         cmd += ["-allowed_extensions", "ALL", "-allowed_segment_extensions", "ALL"]
     if is_live:
         cmd += ["-analyzeduration", "3000000", "-probesize", "3000000"]
@@ -1741,7 +1877,7 @@ def resolve_local_or_url_asset(item, dest_raw):
 
 
 # ==============================================================================
-# MASTER FFMPEG COMMAND BUILDER (v5.1.7)
+# MASTER FFMPEG COMMAND BUILDER (v5.1.8)
 # ==============================================================================
 def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink=False, live_texts=None, live_images=None):
     WORK_DIR.mkdir(parents=True, exist_ok=True)
@@ -1760,7 +1896,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
     bg_color_ff = hex_to_ffcolor(canvas.get("bgColor", "#000000"), "0x000000")
 
     videos_cfg = [v for v in (cfg.get("videos") or []) if (v.get("url") or "").strip()]
-    # v5.1.7-tiktok-wd-hook
+    # v5.1.8-tiktok-wd-hook
     _hs_preprocess_tiktok_videos(videos_cfg, cookie_file='/tmp/cookies.txt')
 
     images_cfg = [im for im in (cfg.get("images") or []) if (im.get("url") or "").strip() or (im.get("localAssetId") or "").strip() or im.get("liveUpdate")]
@@ -2607,7 +2743,7 @@ def run_watchdog():
     ck_path, ck_names = setup_cookies_file()
     if ck_path:
         log(f"Cookie aktif dari Secrets: {', '.join(ck_names)}")
-    log(f"HasStudio v5.1.7 Watchdog dimulai [{SERVER_MODE.upper()} | Run #{run_number or '-'}]. Membaca Secret Gist...")
+    log(f"HasStudio v5.1.8 Watchdog dimulai [{SERVER_MODE.upper()} | Run #{run_number or '-'}]. Membaca Secret Gist...")
 
     _, current_cfg, _, _, _, _ = gist.poll_all(use_etag=False)
     current_rev = int(current_cfg.get("revision", 1))
@@ -2848,7 +2984,7 @@ def run_watchdog():
         push_st("reconnecting", current_rev, {"session_name": session_name, "retries": retries})
         time.sleep(retry_delay)
 
-    log("HasStudio v5.1.7 Watchdog selesai dengan bersih.")
+    log("HasStudio v5.1.8 Watchdog selesai dengan bersih.")
 
 
 if __name__ == "__main__":
