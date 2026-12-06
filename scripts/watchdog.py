@@ -1237,7 +1237,7 @@ def render_underline_text_png(dest_png, text_str, bw, bh, txt_cfg, out_h):
                 max_lw = max(max_lw, bb[2] - bb[0])
             bx0 = 4 if align == "left" else (tw - max_lw - 20 if align == "right" else max(4, (tw - max_lw - 16) // 2))
             bx1 = min(tw - 4, bx0 + max_lw + 16)
-            draw.rounded_rectangle([bx0, max(2, start_y - 6), bx1, min(th - 2, start_y + total_h + 6)], radius=6, fill=(0, 0, 0, 145))
+            draw.rounded_rectangle([bx0, max(2, start_y - 6), bx1, min(th - 2, start_y + total_h + 6)], radius=6, fill=hex_to_rgba(txt_cfg.get("boxColor", "#000000"), txt_cfg.get("boxOpacity", 55)))
 
         ul_thick = max(2, fsize // 14)
         for i, ln in enumerate(lines):
@@ -2215,7 +2215,12 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
 
                     box_part = ""
                     if tx.get("box", False):
-                        bcol = (tx.get("boxColor") or "black@0.55").strip()
+                        raw_bc = (tx.get("boxColor") or "#000000").strip()
+                        if "@" in raw_bc:
+                            bcol = raw_bc
+                        else:
+                            b_op = max(0.0, min(1.0, float(tx.get("boxOpacity", 55) if tx.get("boxOpacity") is not None else 55) / 100.0))
+                            bcol = f"{hex_to_ffcolor(raw_bc, '0x000000')}@{b_op:.2f}"
                         box_part = f":box=1:boxcolor={bcol}:boxborderw=8"
 
                     fc.append(
