@@ -50,7 +50,7 @@ jobs:
             sudo apt-get install -y -qq ffmpeg
           fi
 
-      - name: Run HasStudio v5.1 Server Probe
+      - name: Run HasStudio v5.1.7 Server Probe
         env:
           GIST_ID: ${{ github.event.inputs.gist_id }}
           PROBE_ID: ${{ github.event.inputs.probe_id }}
