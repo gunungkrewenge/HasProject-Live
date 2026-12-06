@@ -420,7 +420,7 @@ class GistClient:
 # MEDIA RESOLVER, MAGIC-BYTES SNIFFER, COOKIES & FFPROBE
 # ==============================================================================
 DIRECT_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".ts", ".m2ts", ".wmv", ".3gp", ".m4v", ".m3u8", ".mpd", ".mp3", ".aac", ".m4a", ".ogg", ".wav", ".opus", ".flac")
-COOKIE_ENV_VARS = ("YT_COOKIES", "COOKIE_TIKTOK", "COOKIE_X", "COOKIE_KICK", "COOKIE_IG", "COOKIE_OTHER")
+COOKIE_ENV_VARS = ("YT_COOKIES", "COOKIE_TIKTOK", "COOKIE_X", "COOKIE_KICK", "COOKIE_IG", "COOKIE_VIDIO", "COOKIE_STREAM", "COOKIE_OTHER")
 
 
 def normalize_cloud_url(url):
@@ -566,7 +566,7 @@ def auto_fill_headers(url, headers_dict, header_mode="auto"):
         elif "bilivideo.com" in low or "bilivideo.cn" in low:
             hdr["referer"] = "https://www.bilibili.com/"
             hdr.setdefault("origin", "https://www.bilibili.com")
-        elif "vidio.com" in low or "vidio-com.akamaized.net" in low:
+        elif "vidio.com" in low or "vidio-com" in low:
             hdr["referer"] = "https://www.vidio.com/"
             hdr.setdefault("origin", "https://www.vidio.com")
     if hdr.get("referer") and not hdr.get("origin"):
@@ -899,6 +899,7 @@ def resolve_media_url(url, mode="auto", headers_dict=None, is_audio_only=False, 
         "source_page_url": orig_page_url,
         "yt_meta": yt_meta,
         "force_hls": force_hls or is_hls_url(url),
+        "force_dash": bool(magic.get("is_dash")) or (".mpd" in url.lower()),
         "http_status": magic.get("http_status", 0),
     }
 
@@ -1608,7 +1609,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
                     if pfb and pfb["has_video"]:
                         rv["headers"] = fb
                         pv = pfb
-            if (not pv or not pv["has_video"]) and (rv.get("yt_meta") or rv.get("ytdlp_pipe_cmd") or rv.get("force_hls")):
+            if (not pv or not pv["has_video"]) and (rv.get("yt_meta") or rv.get("ytdlp_pipe_cmd") or rv.get("force_hls") or rv.get("force_dash")):
                 pv = rv.get("yt_meta") or {"has_video": True, "has_audio": True, "vcodec": "h264", "acodec": "aac", "width": 1280, "height": 720, "fps": 30.0, "bitrate": 0, "duration": 0.0}
         if pv and pv["has_video"]:
             resolved_videos.append((v, rv, pv))
@@ -1790,7 +1791,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
         and not disable_streamlink
         and bool(shutil.which("streamlink"))
         and primary_res["is_live"]
-        and (primary_res.get("force_hls") or ("twitch.tv/" in primary_res["url"].lower() and "/videos/" not in primary_res["url"].lower()))
+        and (primary_res.get("force_hls") or primary_res.get("force_dash") or ("twitch.tv/" in primary_res["url"].lower() and "/videos/" not in primary_res["url"].lower()))
         and 0 not in video_sep_audios
     )
 
@@ -1810,8 +1811,15 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
             for hk, hname in [("referer", "Referer"), ("origin", "Origin"), ("userAgent", "User-Agent"), ("cookie", "Cookie")]:
                 if h0.get(hk):
                     sl += ["--http-header", f"{hname}={h0[hk]}"]
-            sl_url = f"hls://{rv['url']}" if (rv.get("force_hls") and not rv["url"].lower().startswith("hls://")) else rv["url"]
-            sl += [sl_url, "best"]
+            if rv.get("force_dash") and not rv.get("force_hls") and not rv["url"].lower().startswith("dash://"):
+                sl_url = f"dash://{rv['url']}"
+            elif rv.get("force_hls") and not rv["url"].lower().startswith("hls://"):
+                sl_url = f"hls://{rv['url']}"
+            else:
+                sl_url = rv["url"]
+            ph0 = int(v.get("preferredHeight") or 0)
+            sl_qual = f"{ph0}p60,{ph0}p,best" if ph0 > 0 else "best"
+            sl += [sl_url, sl_qual]
             streamlink_cmd = sl
             pipe_name = "Streamlink"
             cmd += ["-fflags", "+genpts+discardcorrupt", "-i", "pipe:0"]
@@ -1870,7 +1878,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
                 opacity_pct=im.get("opacity", 100),
             )
             if pi["live_update"]:
-                cmd += ["-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(out_png)]
+                cmd += ["-re", "-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(out_png)]
                 def _make_img_updater(cfg_copy, dst_p, w_c, h_c, idx_c):
                     def _upd(val):
                         tmp_raw = WORK_DIR / f"img_live_raw_{idx_c}.bin"
@@ -1917,7 +1925,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
         pd["geom"] = (lx, ly, lw, lh)
         out_png = WORK_DIR / f"draw_norm_{pd['idx']}.png"
         render_normalized_rgba_png(pd["raw_path"], out_png, lw, lh, aspect_mode="free", opacity_pct=dr.get("opacity", 100))
-        cmd += ["-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(out_png)]
+        cmd += ["-re", "-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(out_png)]
         layer_input_map[("drawing", pd["idx"])] = input_idx
         input_idx += 1
         def _make_draw_updater(cfg_copy, dst_p, w_c, h_c, idx_c):
@@ -1992,7 +2000,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
                 text_syncer.register(tx["url"].strip(), str(tpath), interval=int(tx.get("syncInterval") or 5), on_update=upd_fn)
             elif src_type == "live":
                 live_text_paths[tid] = (str(tpath), upd_fn)
-            cmd += ["-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(tpath)]
+            cmd += ["-re", "-f", "image2", "-loop", "1", "-framerate", "1", "-i", str(tpath)]
             layer_input_map[("text_png", idx)] = input_idx
             input_idx += 1
         else:
@@ -2027,9 +2035,15 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
             continue
         active_audio_sources.append((f"{bg_aud_in_map[idx]}:a:0", m, ra["is_live"], pa.get("duration", 0.0)))
 
+    base_color_idx = None
+    if not can_video_copy and not has_primary_video:
+        cmd += ["-re", "-f", "lavfi", "-i", f"color=c={bg_color_ff}:s={out_w}x{out_h}:r={out_fps:.2f}"]
+        base_color_idx = input_idx
+        input_idx += 1
+
     anull_idx = None
     if len(active_audio_sources) == 0:
-        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+        cmd += ["-re", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
         anull_idx = input_idx
         input_idx += 1
         can_audio_copy = False
@@ -2040,7 +2054,10 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
     audio_map = f"{vid_in_map[0]}:a:0" if (has_primary_video and anull_idx is None) else f"{anull_idx}:a:0"
 
     if not can_video_copy:
-        fc.append(f"color=c={bg_color_ff}:s={out_w}x{out_h}:r={out_fps:.2f}[base0]")
+        if base_color_idx is not None:
+            fc.append(f"[{base_color_idx}:v]format=rgba[base0]")
+        else:
+            fc.append(f"color=c={bg_color_ff}:s={out_w}x{out_h}:r={out_fps:.2f}[base0]")
         cur_v = "base0"
 
         # Unified Z-Index stack across ALL visual layers
@@ -2091,7 +2108,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
                     fc.append(f"[{in_i}:v]{','.join(flts)}[li{step}]")
                     fc.append(f"[{cur_v}][li{step}]overlay=x={x_e}:y={y_e}{en_p}:shortest=0[v{step}]")
                 else:
-                    fc.append(f"[{cur_v}][{in_i}:v]overlay=x={x_e}:y={y_e}{en_p}:shortest=0[v{step}]")
+                    fc.append(f"[{cur_v}][{in_i}:v]overlay=x={x_e}:y={y_e}{en_p}:eof_action=repeat:shortest=0[v{step}]")
                 cur_v = f"v{step}"
                 step += 1
 
@@ -2100,7 +2117,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
                 lx, ly, lw, lh = obj["geom"]
                 in_i = layer_input_map[(kind, idx)]
                 x_e, y_e, en_p = build_overlay_anim_opts(lx, ly, cfg_o)
-                fc.append(f"[{cur_v}][{in_i}:v]overlay=x={x_e}:y={y_e}{en_p}:shortest=0[v{step}]")
+                fc.append(f"[{cur_v}][{in_i}:v]overlay=x={x_e}:y={y_e}{en_p}:eof_action=repeat:shortest=0[v{step}]")
                 cur_v = f"v{step}"
                 step += 1
 
@@ -2152,7 +2169,7 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
                         y_e = f"'H-mod(t*{spd},H+h)'"
                     else:
                         x_e, y_e, en_p = build_overlay_anim_opts(bx, by, tx)
-                    fc.append(f"[{cur_v}][{in_i}:v]overlay=x={x_e}:y={y_e}{en_p}:shortest=0[v{step}]")
+                    fc.append(f"[{cur_v}][{in_i}:v]overlay=x={x_e}:y={y_e}{en_p}:eof_action=repeat:shortest=0[v{step}]")
                 else:
                     fsize = max(12, int(round(float(tx.get("fontSize", 32)) * (out_h / 720.0))))
                     color = (tx.get("color") or "#ffffff").strip()
@@ -2254,8 +2271,8 @@ def prepare_and_build_ffmpeg(cfg, text_syncer, progress_path, disable_streamlink
             "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
             "-b:v", vbr, "-maxrate", vbr, "-bufsize", buf,
         ]
-        if universal_multi:
-            cmd += ["-minrate", vbr]
+        if universal_multi or not has_primary_video:
+            cmd += ["-minrate", vbr, "-x264-params", "nal-hrd=cbr:force-cfr=1"]
 
     if can_audio_copy:
         cmd += ["-c:a", "copy"]
@@ -2476,6 +2493,7 @@ def run_watchdog():
             last_frame_marker = ""
             last_gist_poll = time.time()
             last_status_push = time.time()
+            last_hb_log = time.time()
             hot_swap_requested = False
 
             while proc.poll() is None and not stop_requested:
@@ -2498,6 +2516,9 @@ def run_watchdog():
                     break
 
                 # Adaptive status push (120s default OFF; 5-15s when Live Monitor ON with 3-min Auto-OFF)
+                if (now - last_hb_log) >= 60:
+                    last_hb_log = now
+                    log(f"[Heartbeat] fps={prog['fps']} | bitrate={prog['bitrate']} | speed={prog['speed']} | uptime={prog['out_time']}")
                 mon_on = gist.is_monitor_active()
                 push_iv = max(5, int(gist.monitor_cfg.get("interval", 10))) if mon_on else ROUTINE_STATUS_PUSH_SEC
                 if (now - last_status_push) >= push_iv:
