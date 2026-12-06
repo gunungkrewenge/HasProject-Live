@@ -38,6 +38,8 @@ COOKIE_ENV_VARS = (
     "COOKIE_X",
     "COOKIE_KICK",
     "COOKIE_IG",
+    "COOKIE_VIDIO",
+    "COOKIE_STREAM",
     "COOKIE_OTHER",
 )
 
@@ -47,6 +49,7 @@ HEADER_CANDIDATES = [
     ("bilivideo", "https://live.bilibili.com/", "https://live.bilibili.com"),
     ("bilibili.com", "https://live.bilibili.com/", "https://live.bilibili.com"),
     ("vidio.com", "https://www.vidio.com/", "https://www.vidio.com"),
+    ("vidio-com", "https://www.vidio.com/", "https://www.vidio.com"),
     ("kick.com", "https://kick.com/", "https://kick.com"),
     ("live-video.net", "https://kick.com/", "https://kick.com"),
     ("tiktok.com", "https://www.tiktok.com/", "https://www.tiktok.com"),
@@ -377,8 +380,14 @@ def pull_test_streamlink(media_url: str, hdrs: dict, seconds: int = 5, force_hls
     for k, v in hdr_dict_to_http(hdrs).items():
         if v:
             sl_cmd += ["--http-header", f"{k}={v}"]
+    is_dash_u = ".mpd" in media_url.lower()
     use_hls_prefix = force_hls or (".m3u8" in media_url.lower())
-    target = f"hls://{media_url}" if (use_hls_prefix and not media_url.lower().startswith("hls://")) else media_url
+    if is_dash_u and not media_url.lower().startswith("dash://"):
+        target = f"dash://{media_url}"
+    elif use_hls_prefix and not media_url.lower().startswith("hls://"):
+        target = f"hls://{media_url}"
+    else:
+        target = media_url
     sl_cmd += [target, "best"]
     ff_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0", "-t", str(seconds), "-c", "copy", "-f", "null", "-"]
 
@@ -599,7 +608,7 @@ def probe_media(url: str, kind: str = "video") -> dict:
     steps.append({"step": "7A. Uji Tarik 5 dtk (FFmpeg Langsung)", "ok": ff_pull["ok"], "note": f"Speed {ff_pull['speed']}x ({ff_pull['wallSec']}s)" if ff_pull["ok"] else f"Gagal/EOF: {ff_pull['error'] or 'EOF dini'}"})
 
     sl_pull = {"ok": False, "wallSec": 0, "speed": 0, "error": "dilewati"}
-    if is_hls and not audio_only:
+    if (is_hls or magic["is_dash"] or ".mpd" in m_url.lower()) and not audio_only:
         sl_pull = pull_test_streamlink(m_url, m_hdr, 5, force_hls=bool(winner.get("is_hls")))
         steps.append({"step": "7B. Uji Tarik 5 dtk (Streamlink -> FFmpeg)", "ok": sl_pull["ok"], "note": f"Speed {sl_pull['speed']}x ({sl_pull['wallSec']}s)" if sl_pull["ok"] else f"Gagal: {sl_pull['error']}"})
 
