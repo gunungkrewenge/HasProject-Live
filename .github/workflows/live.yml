@@ -87,7 +87,7 @@ jobs:
           ffmpeg -version | head -n 2
           ffprobe -version | head -n 1
 
-      - name: Run HasStudio v5.1 Watchdog Engine
+      - name: Run HasStudio v5.1.7 Watchdog Engine
         env:
           SERVER_MODE: github
           GIST_ID: ${{ inputs.gist_id }}
