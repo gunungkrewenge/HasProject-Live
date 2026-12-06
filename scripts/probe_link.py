@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-HasStudio v4.9 — Server Link Diagnostic Probe (scripts/probe_link.py)
-Berjalan pada workflow terpisah (.github/workflows/probe-link.yml) agar 0% mengganggu live aktif.
-Menggunakan format AES-256-GCM dan 6 Secret Cookie yang identik dengan watchdog.py v4.8.
+HasStudio v5.1 — Server Link Diagnostic Probe (scripts/probe_link.py)
+- Universal magic-bytes sniffing (#EXTM3U, <MPD, direct media, image/GIF) for extensionless proxies
+- -allowed_extensions ALL -allowed_segment_extensions ALL on ffprobe/ffmpeg
+- Bonus real 1-frame JPEG thumbnail capture from runner returned in res["frame"]
 """
 
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -19,6 +21,11 @@ from pathlib import Path
 
 import requests
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None
 
 UA_CHROME = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -87,7 +94,7 @@ def gist_headers(token: str) -> dict:
     return {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "HasStudio-Probe/5.0",
+        "User-Agent": "HasStudio-Probe/5.1",
     }
 
 
@@ -165,11 +172,67 @@ def hdr_dict_to_http(h: dict) -> dict:
         out["Origin"] = h["origin"]
     if h.get("userAgent"):
         out["User-Agent"] = h["userAgent"]
+    if h.get("cookie"):
+        out["Cookie"] = h["cookie"]
     return out
 
 
+def sniff_url_magic(url: str, hdrs: dict = None) -> dict:
+    """Sniffs first 2KB + Content-Type to identify extensionless HLS/DASH/image/media proxies."""
+    info = {"kind": "unknown", "is_hls": False, "is_dash": False, "is_live_hint": False, "ctype": ""}
+    if not str(url).lower().startswith(("http://", "https://")):
+        return info
+    req_h = {"User-Agent": UA_CHROME}
+    req_h.update(hdr_dict_to_http(hdrs))
+    try:
+        with requests.get(url, headers=req_h, timeout=10, stream=True, allow_redirects=True) as r:
+            if r.status_code >= 400:
+                return info
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            info["ctype"] = ctype
+            chunk = b""
+            for part in r.iter_content(chunk_size=2048):
+                if part:
+                    chunk += part
+                if len(chunk) >= 2048:
+                    break
+            head = chunk.lstrip()
+            if head.startswith(b"#EXTM3U") or "mpegurl" in ctype:
+                txt = chunk.decode("utf-8", errors="ignore")
+                info["kind"] = "hls"
+                info["is_hls"] = True
+                info["is_live_hint"] = "#EXT-X-ENDLIST" not in txt
+                return info
+            if head.startswith(b"<MPD") or b"<MPD" in head[:400] or "dash+xml" in ctype:
+                txt = chunk.decode("utf-8", errors="ignore").lower()
+                info["kind"] = "dash"
+                info["is_dash"] = True
+                info["is_live_hint"] = 'type="dynamic"' in txt
+                return info
+            if head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM")) or (head.startswith(b"RIFF") and b"WEBP" in head[:16]) or "image/" in ctype:
+                info["kind"] = "image"
+                return info
+            if b"<!doctype html" in head[:300].lower() or b"<html" in head[:300].lower() or "text/html" in ctype:
+                info["kind"] = "html"
+                return info
+            if "video/" in ctype or "audio/" in ctype or "octet-stream" in ctype:
+                info["kind"] = "media"
+                return info
+    except Exception:
+        pass
+    return info
+
+
 def ffprobe_inspect(media_url: str, hdrs: dict = None) -> tuple:
-    cmd = ["ffprobe", "-v", "error", "-analyzeduration", "3000000", "-probesize", "3000000", "-print_format", "json", "-show_format", "-show_streams"]
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-allowed_extensions", "ALL",
+        "-allowed_segment_extensions", "ALL",
+        "-analyzeduration", "3000000",
+        "-probesize", "3000000",
+        "-print_format", "json",
+        "-show_format", "-show_streams",
+    ]
     if str(media_url).lower().startswith(("http://", "https://")):
         hh = hdr_dict_to_http(hdrs)
         if hh:
@@ -221,8 +284,68 @@ def summarize_ffprobe(info: dict) -> dict:
     }
 
 
+def capture_frame_b64(media_url: str, hdrs: dict = None, use_streamlink: bool = False, is_hls: bool = False) -> str:
+    """Captures 1 lightweight JPEG thumbnail (max 320px wide) from runner for Studio preview."""
+    out_jpg = "/tmp/probe_thumb.jpg"
+    try:
+        if os.path.exists(out_jpg):
+            os.remove(out_jpg)
+    except Exception:
+        pass
+    vf = "scale='min(320,iw)':-2"
+    try:
+        if use_streamlink and shutil.which("streamlink"):
+            sl_cmd = ["streamlink", "--stdout", "--loglevel", "error", "--stream-segment-threads", "2"]
+            for k, v in hdr_dict_to_http(hdrs).items():
+                if v:
+                    sl_cmd += ["--http-header", f"{k}={v}"]
+            target = f"hls://{media_url}" if (is_hls and not media_url.lower().startswith("hls://")) else media_url
+            sl_cmd += [target, "best"]
+            ff_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0", "-frames:v", "1", "-vf", vf, "-q:v", "7", out_jpg]
+            sl = subprocess.Popen(sl_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            ff = subprocess.Popen(ff_cmd, stdin=sl.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sl.stdout.close()
+            try:
+                ff.wait(timeout=14)
+            finally:
+                for pr in (ff, sl):
+                    try:
+                        pr.terminate()
+                        pr.wait(timeout=1)
+                    except Exception:
+                        try:
+                            pr.kill()
+                        except Exception:
+                            pass
+        else:
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-allowed_extensions", "ALL",
+                "-allowed_segment_extensions", "ALL",
+            ]
+            if str(media_url).lower().startswith(("http://", "https://")):
+                hh = hdr_dict_to_http(hdrs)
+                if hh:
+                    h_str = "".join(f"{k}: {v}\r\n" for k, v in hh.items() if v)
+                    if h_str:
+                        cmd += ["-headers", h_str]
+                cmd += ["-rw_timeout", "10000000"]
+            cmd += ["-i", media_url, "-frames:v", "1", "-vf", vf, "-q:v", "7", out_jpg]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=14)
+        if os.path.exists(out_jpg) and 0 < os.path.getsize(out_jpg) < 40000:
+            raw = Path(out_jpg).read_bytes()
+            return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+    except Exception:
+        pass
+    return ""
+
+
 def pull_test_ffmpeg(media_url: str, hdrs: dict, seconds: int = 5) -> dict:
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-allowed_extensions", "ALL",
+        "-allowed_segment_extensions", "ALL",
+    ]
     hh = hdr_dict_to_http(hdrs)
     if hh:
         h_str = "".join(f"{k}: {v}\r\n" for k, v in hh.items() if v)
@@ -246,7 +369,7 @@ def pull_test_ffmpeg(media_url: str, hdrs: dict, seconds: int = 5) -> dict:
         return {"ok": False, "wallSec": 22.0, "speed": 0.0, "eofSuspect": False, "error": "timeout 22s"}
 
 
-def pull_test_streamlink(media_url: str, hdrs: dict, seconds: int = 5) -> dict:
+def pull_test_streamlink(media_url: str, hdrs: dict, seconds: int = 5, force_hls: bool = False) -> dict:
     sl_cmd = [
         "streamlink", "--stdout", "--loglevel", "error",
         "--stream-segment-threads", "4", "--ringbuffer-size", "16M",
@@ -254,7 +377,8 @@ def pull_test_streamlink(media_url: str, hdrs: dict, seconds: int = 5) -> dict:
     for k, v in hdr_dict_to_http(hdrs).items():
         if v:
             sl_cmd += ["--http-header", f"{k}={v}"]
-    target = f"hls://{media_url}" if ".m3u8" in media_url.lower() else media_url
+    use_hls_prefix = force_hls or (".m3u8" in media_url.lower())
+    target = f"hls://{media_url}" if (use_hls_prefix and not media_url.lower().startswith("hls://")) else media_url
     sl_cmd += [target, "best"]
     ff_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0", "-t", str(seconds), "-c", "copy", "-f", "null", "-"]
 
@@ -306,17 +430,37 @@ def probe_image(url: str) -> dict:
             ms = int((time.monotonic() - t0) * 1000)
             if r.status_code == 200 and r.content:
                 dst = "/tmp/probe_img.bin"
-                with open(dst, "wb") as f:
-                    f.write(r.content)
+                Path(dst).write_bytes(r.content)
                 ok, info, err = ffprobe_inspect(dst)
+                meta = summarize_ffprobe(info) if ok else {}
+                frame_b64 = ""
+                is_anim = False
+                if Image is not None:
+                    try:
+                        im = Image.open(io.BytesIO(r.content))
+                        w, h = im.size
+                        is_anim = bool(getattr(im, "is_animated", False)) or getattr(im, "n_frames", 1) > 1
+                        if not ok or not meta.get("width"):
+                            meta = {"width": w, "height": h, "vcodec": (im.format or "IMG").lower(), "acodec": "-", "fps": 0, "isLive": False, "copyOk": False}
+                            ok = True
+                        im.seek(0)
+                        im_rgb = im.convert("RGB")
+                        im_rgb.thumbnail((320, 180))
+                        buf = io.BytesIO()
+                        im_rgb.save(buf, format="JPEG", quality=60)
+                        frame_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+                    except Exception:
+                        pass
+                if ok and not frame_b64:
+                    frame_b64 = capture_frame_b64(dst)
                 if ok:
-                    meta = summarize_ffprobe(info)
+                    tag = "Animasi (GIF/WebP)" if is_anim else "Gambar"
                     steps.append({"step": label, "ok": True, "note": f"HTTP 200 ({ms}ms) • {meta['width']}x{meta['height']} ({meta['vcodec']})"})
                     return {
                         "ok": True, "status": "SIAP",
-                        "summary": f"Gambar valid {meta['width']}x{meta['height']} ({meta['vcodec']}) • {label}",
-                        "steps": steps, "meta": meta,
-                        "command": f"curl -fsSL '{u}' -o logo.png && ffprobe logo.png",
+                        "summary": f"{tag} valid {meta['width']}x{meta['height']} ({meta['vcodec']}) • {label}",
+                        "steps": steps, "meta": meta, "frame": frame_b64, "isAnimated": is_anim,
+                        "command": f"curl -fsSL '{u}' -o asset.bin && ffprobe asset.bin",
                         "recipe": {"kind": "image", "extractor": "direct", "engine": "ffmpeg", "headerMode": hmode, "headers": {} if hmode == "none" else hdrs},
                     }
                 steps.append({"step": label, "ok": False, "note": f"HTTP 200 tapi bukan gambar valid: {err}"})
@@ -324,7 +468,7 @@ def probe_image(url: str) -> dict:
                 steps.append({"step": label, "ok": False, "note": f"HTTP {r.status_code} ({ms}ms)"})
         except Exception as e:
             steps.append({"step": label, "ok": False, "note": str(e)[:100]})
-    return {"ok": False, "status": "GAGAL", "summary": "Gambar tidak bisa diakses atau bukan format valid dari IP server.", "steps": steps, "command": "", "recipe": None}
+    return {"ok": False, "status": "GAGAL", "summary": "Gambar/GIF tidak bisa diakses atau bukan format valid dari IP server.", "steps": steps, "command": "", "recipe": None}
 
 
 def probe_text(url: str) -> dict:
@@ -364,12 +508,23 @@ def probe_media(url: str, kind: str = "video") -> dict:
     low = u.lower()
     winner = None
 
+    # 0. Universal Magic-Bytes Sniff (catches extensionless HLS/DASH proxies)
+    magic = sniff_url_magic(u, {})
+    if magic["kind"] == "unknown":
+        magic = sniff_url_magic(u, guess_headers_for_url(u))
+    if magic["is_hls"]:
+        steps.append({"step": "0. Deteksi Magic Bytes", "ok": True, "note": f"Manifest HLS (#EXTM3U) terdeteksi ({'LIVE' if magic['is_live_hint'] else 'VOD'})"})
+    elif magic["is_dash"]:
+        steps.append({"step": "0. Deteksi Magic Bytes", "ok": True, "note": f"Manifest DASH (<MPD) terdeteksi"})
+
     # 1. Direct ffprobe Polos
     ok, info, err = ffprobe_inspect(u, {})
     if ok and (info.get("streams") or []):
         meta = summarize_ffprobe(info)
+        if magic["is_hls"] and magic["is_live_hint"]:
+            meta["isLive"] = True
         steps.append({"step": "1. Direct ffprobe (Polos)", "ok": True, "note": f"{meta['vcodec']}/{meta['acodec']} {meta['width']}x{meta['height']}"})
-        winner = {"media_url": u, "hdrs": {}, "headerMode": "none", "extractor": "direct", "useCookies": False, "useImpersonate": False, "ytClient": "", "meta": meta}
+        winner = {"media_url": u, "hdrs": {}, "headerMode": "none", "extractor": "direct", "useCookies": False, "useImpersonate": False, "ytClient": "", "meta": meta, "is_hls": magic["is_hls"] or (".m3u8" in low)}
     else:
         steps.append({"step": "1. Direct ffprobe (Polos)", "ok": False, "note": err[:90] or "Butuh ekstraktor / header"})
 
@@ -379,10 +534,18 @@ def probe_media(url: str, kind: str = "video") -> dict:
         ok, info, err = ffprobe_inspect(u, cand_h)
         if ok and (info.get("streams") or []):
             meta = summarize_ffprobe(info)
+            if magic["is_hls"] and magic["is_live_hint"]:
+                meta["isLive"] = True
             steps.append({"step": "2. Direct ffprobe + Header", "ok": True, "note": f"{meta['vcodec']}/{meta['acodec']} {meta['width']}x{meta['height']}"})
-            winner = {"media_url": u, "hdrs": cand_h, "headerMode": "auto", "extractor": "direct", "useCookies": False, "useImpersonate": False, "ytClient": "", "meta": meta}
+            winner = {"media_url": u, "hdrs": cand_h, "headerMode": "auto", "extractor": "direct", "useCookies": False, "useImpersonate": False, "ytClient": "", "meta": meta, "is_hls": magic["is_hls"] or (".m3u8" in low)}
         else:
             steps.append({"step": "2. Direct ffprobe + Header", "ok": False, "note": err[:90]})
+
+    # 2B. If magic confirmed HLS proxy even though ffprobe couldn't read segments directly, allow Streamlink trial!
+    if not winner and magic["is_hls"]:
+        cand_h = guess_headers_for_url(u)
+        meta = {"vcodec": "h264", "acodec": "aac", "width": 0, "height": 0, "fps": 0, "duration": 0, "format": "hls", "isLive": magic["is_live_hint"], "copyOk": True}
+        winner = {"media_url": u, "hdrs": cand_h, "headerMode": "auto", "extractor": "direct", "useCookies": False, "useImpersonate": False, "ytClient": "", "meta": meta, "is_hls": True}
 
     # 3-6. yt-dlp bertahap
     yt_trials = [("3. yt-dlp Polos", False, False, "")]
@@ -416,7 +579,7 @@ def probe_media(url: str, kind: str = "video") -> dict:
                         hdrs_used, hmode = cand_h, "auto"
                 meta = summarize_ffprobe(info_p) if ok_p else {"vcodec": "?", "acodec": "?", "width": 0, "height": 0, "fps": 0, "isLive": ".m3u8" in out.lower(), "copyOk": False}
                 steps.append({"step": label, "ok": True, "note": f"Tembus! {meta['vcodec']}/{meta['acodec']} {meta['width']}x{meta['height']}"})
-                winner = {"media_url": out, "hdrs": hdrs_used, "headerMode": hmode, "extractor": "yt-dlp", "useCookies": use_ck, "useImpersonate": use_imp, "ytClient": yt_cli, "meta": meta}
+                winner = {"media_url": out, "hdrs": hdrs_used, "headerMode": hmode, "extractor": "yt-dlp", "useCookies": use_ck, "useImpersonate": use_imp, "ytClient": yt_cli, "meta": meta, "is_hls": ".m3u8" in out.lower()}
             else:
                 e_msg = (p.stderr or p.stdout or f"exit {p.returncode}").strip().splitlines()[0][:100]
                 steps.append({"step": label, "ok": False, "note": e_msg})
@@ -424,20 +587,20 @@ def probe_media(url: str, kind: str = "video") -> dict:
             steps.append({"step": label, "ok": False, "note": "Timeout 25 detik"})
 
     if not winner:
-        hint = "Link gagal diakses dari IP Azure US."
+        hint = "Link gagal diakses dari IP Server."
         if ("youtube.com" in low or "youtu.be" in low) and not ck_path:
             hint += " Secret YT_COOKIES masih kosong — unggah cookie YouTube di tab Akun."
         return {"ok": False, "status": "GAGAL", "summary": hint, "steps": steps, "command": "", "recipe": None}
 
     m_url, m_hdr = winner["media_url"], winner["hdrs"]
-    is_hls = (".m3u8" in m_url.lower()) or winner["meta"].get("isLive", False)
+    is_hls = bool(winner.get("is_hls")) or (".m3u8" in m_url.lower()) or winner["meta"].get("isLive", False)
 
     ff_pull = pull_test_ffmpeg(m_url, m_hdr, 5)
     steps.append({"step": "7A. Uji Tarik 5 dtk (FFmpeg Langsung)", "ok": ff_pull["ok"], "note": f"Speed {ff_pull['speed']}x ({ff_pull['wallSec']}s)" if ff_pull["ok"] else f"Gagal/EOF: {ff_pull['error'] or 'EOF dini'}"})
 
     sl_pull = {"ok": False, "wallSec": 0, "speed": 0, "error": "dilewati"}
     if is_hls and not audio_only:
-        sl_pull = pull_test_streamlink(m_url, m_hdr, 5)
+        sl_pull = pull_test_streamlink(m_url, m_hdr, 5, force_hls=bool(winner.get("is_hls")))
         steps.append({"step": "7B. Uji Tarik 5 dtk (Streamlink -> FFmpeg)", "ok": sl_pull["ok"], "note": f"Speed {sl_pull['speed']}x ({sl_pull['wallSec']}s)" if sl_pull["ok"] else f"Gagal: {sl_pull['error']}"})
 
     if sl_pull["ok"]:
@@ -446,6 +609,13 @@ def probe_media(url: str, kind: str = "video") -> dict:
         best_engine, best_pull = "ffmpeg", ff_pull
     else:
         best_engine, best_pull = ("streamlink" if (is_hls and not audio_only) else "ffmpeg"), ff_pull
+
+    # Bonus: Capture 1 real JPEG frame from server for Studio preview!
+    frame_b64 = ""
+    if not audio_only:
+        frame_b64 = capture_frame_b64(m_url, m_hdr, use_streamlink=(best_engine == "streamlink"), is_hls=bool(winner.get("is_hls")))
+        if frame_b64:
+            steps.append({"step": "8. Ambil 1 Frame Preview", "ok": True, "note": "Frame asli berhasil diambil dari server!"})
 
     cmd_parts = []
     if winner["extractor"] == "yt-dlp":
@@ -464,13 +634,13 @@ def probe_media(url: str, kind: str = "video") -> dict:
 
     if best_engine == "streamlink":
         sl_hdr_flags = "".join(f" --http-header '{k}={v}'" for k, v in hdr_dict_to_http(m_hdr).items())
-        tgt = f"hls://{src_ref}" if winner["extractor"] == "direct" and ".m3u8" in u.lower() else src_ref
+        tgt = f"hls://{src_ref}" if (winner["extractor"] == "direct" and (bool(winner.get("is_hls")) or ".m3u8" in u.lower())) else src_ref
         cmd_parts.append(f"streamlink --stdout --stream-segment-threads 4 --ringbuffer-size 32M{sl_hdr_flags} {tgt} best | ffmpeg -re -i pipe:0 -c copy -f flv '<RTMP_URL>/<STREAM_KEY>'")
     else:
         hh = hdr_dict_to_http(m_hdr)
         hs = "".join(f"{k}: {v}\\r\\n" for k, v in hh.items())
         ff_hdr_flags = f" -headers $'{hs}'" if hs else ""
-        cmd_parts.append(f"ffmpeg -re -reconnect 1 -reconnect_streamed 1{ff_hdr_flags} -i {src_ref} -c copy -f flv '<RTMP_URL>/<STREAM_KEY>'")
+        cmd_parts.append(f"ffmpeg -re -allowed_extensions ALL -allowed_segment_extensions ALL -reconnect 1 -reconnect_streamed 1{ff_hdr_flags} -i {src_ref} -c copy -f flv '<RTMP_URL>/<STREAM_KEY>'")
 
     meta = winner["meta"]
     mode_tag = "COPY OK" if meta.get("copyOk") else "DISARANKAN ENCODE"
@@ -489,6 +659,7 @@ def probe_media(url: str, kind: str = "video") -> dict:
         "codecLabel": f"{meta.get('vcodec','-')}/{meta.get('acodec','-')} ({mode_tag})",
         "pullSpeed": f"{best_pull['speed']}x ({best_pull['wallSec']}s)",
         "meta": meta,
+        "frame": frame_b64,
         "steps": steps,
         "command": "\n".join(cmd_parts),
         "recipe": {
@@ -502,6 +673,7 @@ def probe_media(url: str, kind: str = "video") -> dict:
             "ytClient": winner["ytClient"],
             "mode": "live" if meta.get("isLive", True) else "vod",
             "copyOk": bool(meta.get("copyOk")),
+            "forceHls": bool(winner.get("is_hls")),
         },
     }
 
@@ -523,7 +695,7 @@ def main():
 
     url = (req.get("url") or "").strip()
     kind = (req.get("kind") or "video").lower()
-    log(f"Mulai tes kind={kind} target={mask_url(url)}")
+    log(f"Mulai tes v5.1 kind={kind} target={mask_url(url)}")
 
     if kind == "image":
         res = probe_image(url)
